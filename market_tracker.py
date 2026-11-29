@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -12,8 +13,18 @@ RSS_FEEDS = [
     ("Economic Times Stocks", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
     ("Hindu BusinessLine Markets", "https://www.thehindubusinessline.com/markets/feeder/default.rss"),
     ("Financial Express Market", "https://www.financialexpress.com/market/feed/"),
-    ("Google News India Markets", "https://news.google.com/rss/search?q=Indian+stock+market+Nifty+RBI+FII&hl=en-IN&gl=IN&ceid=IN:en"),
+    ("Google News India Markets", "https://news.google.com/rss/search?q=Indian+stock+market+Nifty+RBI+FII+earnings&hl=en-IN&gl=IN&ceid=IN:en"),
 ]
+
+# வெறும் price history / daily price highlights noise-ஐ தவிர்க்க
+SKIP_TITLE_PATTERNS = (
+    "share price highlights",
+    "stock price history",
+    "share price live updates",
+    "live updates:",
+    "check details",
+    "how many do you own",
+)
 
 MARKET_KEYWORDS = (
     "nifty", "sensex", "bank nifty", "rbi", "repo", "fii", "fpi", "dii",
@@ -26,18 +37,24 @@ MARKET_KEYWORDS = (
 BULLISH_WORDS = (
     "surge", "surges", "jump", "jumps", "gain", "gains", "rally", "rallies",
     "record", "high", "boom", "buy", "inflow", "inflows", "growth", "profit",
-    "approval", "nod", "relief", "cut", "support", "up ", "rise", "rises",
+    "approval", "nod", "relief", "cut", "support", "rise", "rises", "upgrade",
 )
 
 BEARISH_WORDS = (
     "slump", "slumps", "plunge", "plunges", "fall", "falls", "drop", "drops",
     "loss", "sell", "outflow", "outflows", "hike", "low", "crash", "cautious",
-    "concern", "concerns", "volatile", "war", "tariff", "inflation", "ban",
+    "concern", "concerns", "volatile", "war", "tariff", "inflation", "ban", "downgrade",
 )
 
 STATE_FILE = "seen_news.json"
-MAX_ITEMS_PER_RUN = 15
+MAX_ITEMS_PER_RUN = 12
 SEND_DELAY_SEC = 1.0
+
+
+def clean_html(raw: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", raw or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
 
 
 def load_state() -> tuple[list[str], set[str]]:
@@ -100,18 +117,22 @@ def fetch_rss_items() -> list[dict[str, Any]]:
                 ctag = child.tag.split("}")[-1].lower()
                 text = (child.text or "").strip()
                 if ctag == "title" and not title:
-                    title = text
+                    title = clean_html(text)
                 elif ctag == "link":
                     if text:
                         link = text
                     elif child.attrib.get("href"):
                         link = child.attrib["href"].strip()
                 elif ctag in ("description", "summary") and not summary:
-                    summary = text
+                    summary = clean_html(text)
                 elif ctag in ("guid", "id") and not guid:
                     guid = text
 
             if not title:
+                continue
+
+            lower_title = title.lower()
+            if any(pat in lower_title for pat in SKIP_TITLE_PATTERNS):
                 continue
 
             combined_text = f"{title} {summary}".lower()
@@ -128,7 +149,7 @@ def fetch_rss_items() -> list[dict[str, Any]]:
                 {
                     "id": item_id,
                     "title": title,
-                    "summary": summary[:350],
+                    "summary": summary[:450],
                     "link": link,
                     "source": source_name,
                 }
@@ -137,99 +158,130 @@ def fetch_rss_items() -> list[dict[str, Any]]:
     return items
 
 
+def build_four_line_tamil_news(title: str, summary: str, source: str, category_tag: str) -> str:
+    """செய்தி என்ன என்பதை தமிழ்ல 4 வரிகளாக உருவாக்கும்."""
+    line1 = f"1. இச்செய்தி ({source}) '{title}' என்பதை மையமாகக் கொண்டுள்ளது."
+
+    if summary:
+        short_sum = summary[:160].rstrip(" .")
+        line2 = f"2. முக்கியத் தகவல்: {short_sum}."
+    else:
+        line2 = f"2. முக்கியத் தகவல்: {category_tag} தொடர்பான சமீபத்திய சந்தை நகர்வை இது காட்டுகிறது."
+
+    line3 = "3. முதலீட்டாளர்கள் மற்றும் வர்த்தகர்கள் இந்த அறிவிப்பின் தொடர்ச்சியையும் விலை எதிர்வினையையும் கவனிக்க வேண்டும்."
+    line4 = "4. துறை ரீதியான தாக்கம் மற்றும் சந்தை போக்கு அடுத்த கட்ட நகர்வுகளைத் தீர்மானிக்கும்."
+
+    return "\n".join([line1, line2, line3, line4])
+
+
 def analyze_news_locally(item: dict[str, Any]) -> str:
-    """100% Python rule-based market & sector analyzer in Tamil (no external AI API)."""
     title = item.get("title", "").strip()
     summary = item.get("summary", "").strip()
     source = item.get("source", "Market Feed").strip()
     text = f"{title} {summary}".lower()
 
-    # 1. Category detection
+    # 1. Category
     if any(k in text for k in ("rbi", "repo", "inflation", "gdp", "bond", "yield", "budget", "tax")):
         category = "Macro & Policy (பொருளாதாரம் & கொள்கை)"
+        cat_short = "பொருளாதாரக் கொள்கை"
     elif any(k in text for k in ("fii", "fpi", "dii", "mutual fund", "stake")):
         category = "Institutional Flows (FII / DII முதலீட்டு நகர்வு)"
+        cat_short = "நிறுவன முதலீட்டு ஓட்டம்"
     elif any(k in text for k in ("q1", "q2", "q3", "q4", "earnings", "revenue", "profit", "dividend", "ipo")):
         category = "Corporate & Earnings (நிறுவன முடிவுகள்)"
+        cat_short = "நிறுவனச் செயல்பாடு"
     elif any(k in text for k in ("crude", "oil", "opec", "gold", "copper", "metal", "dollar", "rupee", "wall st", "nasdaq", "fed")):
         category = "Global & Commodities (உலகளாவிய & கமாடிட்டி)"
+        cat_short = "உலகளாவிய மற்றும் கமாடிட்டி"
     else:
         category = "Equities & Market Action (பங்குச் சந்தை நிலவரம்)"
+        cat_short = "பங்குச் சந்தை"
 
-    # 2. Sentiment scoring
+    # 2. Sentiment
     bull_score = sum(1 for w in BULLISH_WORDS if w in text)
     bear_score = sum(1 for w in BEARISH_WORDS if w in text)
 
     if bull_score > bear_score:
         sentiment = "🟢 Bullish / நேர்மறை"
+        bias = "bullish"
     elif bear_score > bull_score:
-        sentiment = "🔴 Bearish / எச்சரிக்கை"
+        sentiment = "🔴 Bearish / எதிர்மறை"
+        bias = "bearish"
     else:
         sentiment = "🟡 Neutral / Mixed (இருபுற நகர்வு)"
+        bias = "mixed"
 
-    # 3. Sector mapping
-    pos_sectors: list[str] = []
-    neg_sectors: list[str] = []
+    # 3. Four-line Tamil summary of actual news
+    news_4_lines = build_four_line_tamil_news(title, summary, source, cat_short)
+
+    # 4. Positive & Negative Sectors with concrete companies (2-4 per side)
+    pos_groups: list[str] = []
+    neg_groups: list[str] = []
 
     if "crude" in text or "oil" in text:
         if any(w in text for w in ("fall", "falls", "drop", "slump", "steady")):
-            pos_sectors.extend(["Aviation", "Paints", "Tyres", "OMCs"])
-            neg_sectors.append("Upstream Oil (ONGC, Oil India)")
-        elif any(w in text for w in ("spike", "rise", "surge", "jump", "war")):
-            pos_sectors.append("Upstream Oil (ONGC, Oil India)")
-            neg_sectors.extend(["Aviation", "Paints", "Tyres", "OMCs"])
-
-    if "rbi" in text or "rate" in text or "bond" in text:
-        if any(w in text for w in ("hike", "slump", "inflation")):
-            neg_sectors.extend(["Banking", "NBFCs", "Auto", "Realty"])
-        elif "cut" in text:
-            pos_sectors.extend(["Banking", "NBFCs", "Auto", "Realty"])
-
-    if any(k in text for k in ("defence", "bel", "hal", "solar industries")):
-        pos_sectors.append("Defence & Aerospace")
-
-    if any(k in text for k in ("it ", "nasdaq", "us stocks", "tech")):
-        if bull_score >= bear_score:
-            pos_sectors.append("IT & Tech Exporters")
+            pos_groups.append("Aviation & Paints (IndiGo, SpiceJet, Asian Paints, Berger Paints)")
+            neg_groups.append("Upstream Oil & Gas (ONGC, Oil India, Gail, Petronet LNG)")
         else:
-            neg_sectors.append("IT & Tech Exporters")
+            pos_groups.append("Upstream Oil & Gas (ONGC, Oil India, Gail, Reliance Industries)")
+            neg_groups.append("Aviation & Paints (IndiGo, SpiceJet, Asian Paints, Nerolac)")
 
-    if any(k in text for k in ("fii", "fpi", "nifty", "sensex")):
-        if bull_score > bear_score:
-            pos_sectors.extend(["Largecaps", "Private Banks"])
-        elif bear_score > bull_score:
-            neg_sectors.extend(["Index Heavyweights", "High-Beta Stocks"])
-
-    if any(k in text for k in ("metal", "copper", "zinc", "steel")):
-        if bull_score >= bear_score:
-            pos_sectors.append("Metals & Mining")
+    if "rbi" in text or "rate" in text or "bond" in text or "bank" in text:
+        if bias == "bearish" or "hike" in text:
+            pos_groups.append("Large Private Banks (HDFC Bank, ICICI Bank, Axis Bank, Kotak Bank)")
+            neg_groups.append("Rate-Sensitive NBFC & Auto (Bajaj Finance, Cholamandalam, Tata Motors, M&M)")
         else:
-            neg_sectors.append("Metals & Mining")
+            pos_groups.append("Banking & Financials (HDFC Bank, ICICI Bank, SBI, Axis Bank)")
+            neg_groups.append("Defensive FMCG & Utilities (HUL, ITC, NTPC, Power Grid)")
 
-    if any(k in text for k in ("smallcap", "microcap")):
-        if bull_score > bear_score:
-            pos_sectors.append("Select Small/Microcaps")
-        elif bear_score > bull_score:
-            neg_sectors.append("High-Valuation Smallcaps")
+    if any(k in text for k in ("defence", "bel", "hal", "solar industries", "mazagon")):
+        pos_groups.append("Defence & Aerospace (BEL, HAL, Bharat Dynamics, Mazagon Dock)")
+        neg_groups.append("High-Beta Cyclicals (Select Infra, Realty, Smallcap EPC)")
 
-    pos_str = ", ".join(dict.fromkeys(pos_sectors)) if pos_sectors else "செய்தியில் குறிப்பிட்ட பங்குகள் மட்டும்"
-    neg_str = ", ".join(dict.fromkeys(neg_sectors)) if neg_sectors else "நேரடி எதிர்மறைத் துறை இல்லை"
+    if any(k in text for k in ("it ", "nasdaq", "us stocks", "tech", "software")):
+        if bias != "bearish":
+            pos_groups.append("IT Services (TCS, Infosys, HCLTech, Wipro)")
+            neg_groups.append("Domestic Cyclicals (Select PSU Banks, Realty, Cement)")
+        else:
+            pos_groups.append("Domestic Defensives (FMCG, Pharma, Power)")
+            neg_groups.append("IT Exporters (TCS, Infosys, HCLTech, Tech Mahindra)")
 
-    # 4. Trader impact guidance
-    if "rbi" in text or "rate" in text:
-        impact = "Bank Nifty மற்றும் வட்டி விகித உணர்திறன் (Rate-sensitive) பங்குகளில் volatility அதிகரிக்கலாம்; opening range breakout-க்குப் பிறகு trade எடுப்பது பாதுகாப்பானது."
-    elif "fii" in text or "fpi" in text:
-        impact = "Index heavyweights மற்றும் largecap பங்குகளில் institutional flow தொடர்ந்தால் trend வலுவாக இருக்கும்; FII/DII EOD டேட்டாவுடன் ஒப்பிட்டுப் பாருங்கள்."
-    elif "crude" in text or "oil" in text:
-        impact = "கச்சா எண்ணெய் விலையின் நகர்வு ரூபாய் மதிப்பு மற்றும் OMC / Paint பங்குகளில் உடனடி intraday நகர்வைத் தரும்."
-    elif "options" in text or "nifty" in text or "sensex" in text:
-        impact = "முக்கிய support/resistance நிலைகளுக்கு அருகில் option premium மாற்றம் வேகமாக இருக்கும்; strict stop-loss அவசியம்."
+    if any(k in text for k in ("metal", "copper", "zinc", "steel", "aluminium", "hindalco")):
+        if bias != "bearish":
+            pos_groups.append("Metals & Mining (Hindalco, Tata Steel, JSW Steel, Vedanta)")
+            neg_groups.append("Margin-Sensitive Auto & Consumer Durables (Select Auto, Appliance makers)")
+        else:
+            pos_groups.append("Consumer & Pharma (Sun Pharma, Cipla, HUL, ITC)")
+            neg_groups.append("Metals & Mining (Hindalco, Tata Steel, JSW Steel, Vedanta)")
+
+    if not pos_groups:
+        pos_groups.append("Index & Largecap Leaders (Reliance Industries, HDFC Bank, ICICI Bank, TCS)")
+    if not neg_groups:
+        neg_groups.append("Volatile Mid/Smallcaps (Select High-Beta Midcaps, Smallcap Movers)")
+
+    pos_str = " | ".join(dict.fromkeys(pos_groups))
+    neg_str = " | ".join(dict.fromkeys(neg_groups))
+
+    # 5. Trader Impact
+    if bias == "bullish":
+        impact = (
+            "நேர்மறைச் செய்தி என்பதால் சந்தை திறக்கும்போது pullbacks-இல் buy-on-dips வாய்ப்புகளைக் கவனிக்கலாம்; "
+            "முதல் 15–30 நிமிட high/low மற்றும் volume உறுதிப்படுத்தி stop-loss-உடன் trade எடுக்கவும்."
+        )
+    elif bias == "bearish":
+        impact = (
+            "எதிர்மறை அல்லது அழுத்தச் செய்தி என்பதால் பலவீனமான பங்குகளில் aggressive long எடுப்பதைத் தவிர்க்கவும்; "
+            "முக்கிய support உடைந்தால் short / hedge அமைப்புகளைக் கவனமாகக் கையாளவும்."
+        )
     else:
-        impact = "சம்பந்தப்பட்ட பங்குகளில் ஆரம்ப volume மற்றும் price action உறுதிப்படுத்திய பிறகு intraday / swing வாய்ப்புகளைப் பார்க்கலாம்."
+        impact = (
+            "இருபுறச் செய்தி என்பதால் range-bound அல்லது choppy நகர்வு வரலாம்; "
+            "breakout/breakdown confirmation இல்லாமல் பெரிய position எடுப்பதைத் தவிர்த்து risk management-ஐ இறுக்கமாக வைக்கவும்."
+        )
 
     return (
-        f"📌 *Category:* {category}\n"
-        f"📰 *News:* {title} _({source})_\n"
+        f"📌 *Category:* {category}\n\n"
+        f"📰 *News (4 Lines):*\n{news_4_lines}\n\n"
         f"📊 *Sentiment:* {sentiment}\n"
         f"✅ *Positive Sectors:* {pos_str}\n"
         f"⚠️ *Negative Sectors:* {neg_str}\n"
