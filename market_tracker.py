@@ -1,84 +1,43 @@
 import hashlib
 import json
 import os
-import random
 import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Any
-from google import genai
-from google.genai import types
-
-MODELS = ["gemini-3.8-flash", "gemini-2.5-flash-lite"]
-
-TRANSIENT_ERRORS = (
-    "503",
-    "429",
-    "500",
-    "UNAVAILABLE",
-    "disconnected",
-    "timed out",
-    "timeout",
-    "RESOURCE_EXHAUSTED",
-)
 
 RSS_FEEDS = [
     ("Economic Times Markets", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"),
     ("Economic Times Stocks", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
-    ("Moneycontrol Markets", "https://www.moneycontrol.com/rss/marketreports.xml"),
-    ("Business Standard Markets", "https://www.business-standard.com/rss/markets-106.html"),
-    ("Livemint Markets", "https://www.livemint.com/rss/markets"),
+    ("Hindu BusinessLine Markets", "https://www.thehindubusinessline.com/markets/feeder/default.rss"),
+    ("Financial Express Market", "https://www.financialexpress.com/market/feed/"),
+    ("Google News India Markets", "https://news.google.com/rss/search?q=Indian+stock+market+Nifty+RBI+FII&hl=en-IN&gl=IN&ceid=IN:en"),
 ]
 
 MARKET_KEYWORDS = (
-    "nifty",
-    "sensex",
-    "bank nifty",
-    "rbi",
-    "repo",
-    "fii",
-    "fpi",
-    "dii",
-    "ipo",
-    "earnings",
-    "q1",
-    "q2",
-    "q3",
-    "q4",
-    "dividend",
-    "sebi",
-    "stock",
-    "stocks",
-    "equity",
-    "futures",
-    "options",
-    "f&o",
-    "crude",
-    "rupee",
-    "inflation",
-    "gdp",
-    "budget",
-    "defence",
-    "it ",
-    "pharma",
-    "auto",
-    "metal",
-    "market",
+    "nifty", "sensex", "bank nifty", "rbi", "repo", "fii", "fpi", "dii",
+    "ipo", "earnings", "q1", "q2", "q3", "q4", "dividend", "sebi",
+    "stock", "stocks", "equity", "futures", "options", "f&o",
+    "crude", "oil", "rupee", "inflation", "gdp", "budget",
+    "defence", "pharma", "auto", "metal", "banking", "bank", "market",
+)
+
+BULLISH_WORDS = (
+    "surge", "surges", "jump", "jumps", "gain", "gains", "rally", "rallies",
+    "record", "high", "boom", "buy", "inflow", "inflows", "growth", "profit",
+    "approval", "nod", "relief", "cut", "support", "up ", "rise", "rises",
+)
+
+BEARISH_WORDS = (
+    "slump", "slumps", "plunge", "plunges", "fall", "falls", "drop", "drops",
+    "loss", "sell", "outflow", "outflows", "hike", "low", "crash", "cautious",
+    "concern", "concerns", "volatile", "war", "tariff", "inflation", "ban",
 )
 
 STATE_FILE = "seen_news.json"
-BATCH_SIZE = 5
-MAX_AI_ATTEMPTS = 3
-INTER_BATCH_SLEEP_SEC = 1.5
-MAX_ITEMS_PER_RUN = 25
-
-
-def create_gemini_client(api_key: str) -> genai.Client:
-    return genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(timeout=45_000),
-    )
+MAX_ITEMS_PER_RUN = 15
+SEND_DELAY_SEC = 1.0
 
 
 def load_state() -> tuple[list[str], set[str]]:
@@ -108,13 +67,18 @@ def save_state(seen_ids: list[str]) -> None:
 def fetch_rss_items() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen_in_run: set[str] = set()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/rss+xml, application/xml, text/xml, */*",
+    }
 
     for source_name, feed_url in RSS_FEEDS:
         try:
-            req = urllib.request.Request(
-                feed_url,
-                headers={"User-Agent": "Mozilla/5.0 (KairalzMarketsBot/1.0)"},
-            )
+            req = urllib.request.Request(feed_url, headers=headers)
             with urllib.request.urlopen(req, timeout=20) as resp:
                 xml_data = resp.read()
             root = ET.fromstring(xml_data)
@@ -164,7 +128,7 @@ def fetch_rss_items() -> list[dict[str, Any]]:
                 {
                     "id": item_id,
                     "title": title,
-                    "summary": summary[:400],
+                    "summary": summary[:350],
                     "link": link,
                     "source": source_name,
                 }
@@ -173,97 +137,107 @@ def fetch_rss_items() -> list[dict[str, Any]]:
     return items
 
 
-def call_gemini_with_retry(
-    client: genai.Client,
-    prompt: str,
-    max_attempts: int = MAX_AI_ATTEMPTS,
-) -> str:
-    for model in MODELS:
-        for attempt in range(max_attempts):
-            try:
-                response = client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                )
-                text = (response.text or "").strip()
-                if text:
-                    return text
-            except Exception as exc:
-                err_str = str(exc)
-                if not any(token in err_str for token in TRANSIENT_ERRORS):
-                    raise
-                wait_sec = (2 ** attempt) * 3 + random.uniform(0.2, 1.2)
-                print(
-                    f"[Gemini] {model} attempt {attempt + 1}/{max_attempts} failed "
-                    f"({err_str[:120]}). Retrying in {wait_sec:.1f}s..."
-                )
-                time.sleep(wait_sec)
-        print(f"[Gemini] Switching from '{model}' to next fallback model.")
-    return ""
+def analyze_news_locally(item: dict[str, Any]) -> str:
+    """100% Python rule-based market & sector analyzer in Tamil (no external AI API)."""
+    title = item.get("title", "").strip()
+    summary = item.get("summary", "").strip()
+    source = item.get("source", "Market Feed").strip()
+    text = f"{title} {summary}".lower()
 
+    # 1. Category detection
+    if any(k in text for k in ("rbi", "repo", "inflation", "gdp", "bond", "yield", "budget", "tax")):
+        category = "Macro & Policy (பொருளாதாரம் & கொள்கை)"
+    elif any(k in text for k in ("fii", "fpi", "dii", "mutual fund", "stake")):
+        category = "Institutional Flows (FII / DII முதலீட்டு நகர்வு)"
+    elif any(k in text for k in ("q1", "q2", "q3", "q4", "earnings", "revenue", "profit", "dividend", "ipo")):
+        category = "Corporate & Earnings (நிறுவன முடிவுகள்)"
+    elif any(k in text for k in ("crude", "oil", "opec", "gold", "copper", "metal", "dollar", "rupee", "wall st", "nasdaq", "fed")):
+        category = "Global & Commodities (உலகளாவிய & கமாடிட்டி)"
+    else:
+        category = "Equities & Market Action (பங்குச் சந்தை நிலவரம்)"
 
-def build_batch_prompt(items: list[dict[str, Any]]) -> str:
-    formatted_items = []
-    for idx, item in enumerate(items, start=1):
-        formatted_items.append(
-            f"Item {idx}:\n"
-            f"- Title: {item.get('title', '').strip()}\n"
-            f"- Summary: {item.get('summary', '').strip()}\n"
-            f"- Source: {item.get('source', '').strip()}"
-        )
-    joined = "\n\n".join(formatted_items)
+    # 2. Sentiment scoring
+    bull_score = sum(1 for w in BULLISH_WORDS if w in text)
+    bear_score = sum(1 for w in BEARISH_WORDS if w in text)
+
+    if bull_score > bear_score:
+        sentiment = "🟢 Bullish / நேர்மறை"
+    elif bear_score > bull_score:
+        sentiment = "🔴 Bearish / எச்சரிக்கை"
+    else:
+        sentiment = "🟡 Neutral / Mixed (இருபுற நகர்வு)"
+
+    # 3. Sector mapping
+    pos_sectors: list[str] = []
+    neg_sectors: list[str] = []
+
+    if "crude" in text or "oil" in text:
+        if any(w in text for w in ("fall", "falls", "drop", "slump", "steady")):
+            pos_sectors.extend(["Aviation", "Paints", "Tyres", "OMCs"])
+            neg_sectors.append("Upstream Oil (ONGC, Oil India)")
+        elif any(w in text for w in ("spike", "rise", "surge", "jump", "war")):
+            pos_sectors.append("Upstream Oil (ONGC, Oil India)")
+            neg_sectors.extend(["Aviation", "Paints", "Tyres", "OMCs"])
+
+    if "rbi" in text or "rate" in text or "bond" in text:
+        if any(w in text for w in ("hike", "slump", "inflation")):
+            neg_sectors.extend(["Banking", "NBFCs", "Auto", "Realty"])
+        elif "cut" in text:
+            pos_sectors.extend(["Banking", "NBFCs", "Auto", "Realty"])
+
+    if any(k in text for k in ("defence", "bel", "hal", "solar industries")):
+        pos_sectors.append("Defence & Aerospace")
+
+    if any(k in text for k in ("it ", "nasdaq", "us stocks", "tech")):
+        if bull_score >= bear_score:
+            pos_sectors.append("IT & Tech Exporters")
+        else:
+            neg_sectors.append("IT & Tech Exporters")
+
+    if any(k in text for k in ("fii", "fpi", "nifty", "sensex")):
+        if bull_score > bear_score:
+            pos_sectors.extend(["Largecaps", "Private Banks"])
+        elif bear_score > bull_score:
+            neg_sectors.extend(["Index Heavyweights", "High-Beta Stocks"])
+
+    if any(k in text for k in ("metal", "copper", "zinc", "steel")):
+        if bull_score >= bear_score:
+            pos_sectors.append("Metals & Mining")
+        else:
+            neg_sectors.append("Metals & Mining")
+
+    if any(k in text for k in ("smallcap", "microcap")):
+        if bull_score > bear_score:
+            pos_sectors.append("Select Small/Microcaps")
+        elif bear_score > bull_score:
+            neg_sectors.append("High-Valuation Smallcaps")
+
+    pos_str = ", ".join(dict.fromkeys(pos_sectors)) if pos_sectors else "செய்தியில் குறிப்பிட்ட பங்குகள் மட்டும்"
+    neg_str = ", ".join(dict.fromkeys(neg_sectors)) if neg_sectors else "நேரடி எதிர்மறைத் துறை இல்லை"
+
+    # 4. Trader impact guidance
+    if "rbi" in text or "rate" in text:
+        impact = "Bank Nifty மற்றும் வட்டி விகித உணர்திறன் (Rate-sensitive) பங்குகளில் volatility அதிகரிக்கலாம்; opening range breakout-க்குப் பிறகு trade எடுப்பது பாதுகாப்பானது."
+    elif "fii" in text or "fpi" in text:
+        impact = "Index heavyweights மற்றும் largecap பங்குகளில் institutional flow தொடர்ந்தால் trend வலுவாக இருக்கும்; FII/DII EOD டேட்டாவுடன் ஒப்பிட்டுப் பாருங்கள்."
+    elif "crude" in text or "oil" in text:
+        impact = "கச்சா எண்ணெய் விலையின் நகர்வு ரூபாய் மதிப்பு மற்றும் OMC / Paint பங்குகளில் உடனடி intraday நகர்வைத் தரும்."
+    elif "options" in text or "nifty" in text or "sensex" in text:
+        impact = "முக்கிய support/resistance நிலைகளுக்கு அருகில் option premium மாற்றம் வேகமாக இருக்கும்; strict stop-loss அவசியம்."
+    else:
+        impact = "சம்பந்தப்பட்ட பங்குகளில் ஆரம்ப volume மற்றும் price action உறுதிப்படுத்திய பிறகு intraday / swing வாய்ப்புகளைப் பார்க்கலாம்."
 
     return (
-        "You are a financial market analyst. Analyze each news item below in Tamil "
-        "for Indian equity, derivatives, and macro traders.\n"
-        "Return a valid JSON array with one object per item in the exact same order:\n"
-        '[{"index": 1, "analysis": "Category: ...\\nNews: ...\\n'
-        'Positive Sectors: ...\\nNegative Sectors: ...\\nHow It Will Affect Traders: ..."}]\n\n'
-        f"{joined}"
+        f"📌 *Category:* {category}\n"
+        f"📰 *News:* {title} _({source})_\n"
+        f"📊 *Sentiment:* {sentiment}\n"
+        f"✅ *Positive Sectors:* {pos_str}\n"
+        f"⚠️ *Negative Sectors:* {neg_str}\n"
+        f"🎯 *Trader Impact:* {impact}"
     )
 
 
-def parse_batch_response(raw_text: str, expected_count: int) -> dict[int, str]:
-    cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        cleaned = "\n".join(lines[1:-1] if lines[-1].startswith("```") else lines[1:]).strip()
-
-    start = cleaned.find("[")
-    end = cleaned.rfind("]")
-    if start == -1 or end == -1 or end <= start:
-        return {}
-
-    try:
-        parsed = json.loads(cleaned[start : end + 1])
-    except json.JSONDecodeError:
-        return {}
-
-    results: dict[int, str] = {}
-    if isinstance(parsed, list):
-        for entry in parsed:
-            if not isinstance(entry, dict):
-                continue
-            idx = entry.get("index")
-            analysis = (entry.get("analysis") or "").strip()
-            if isinstance(idx, int) and 1 <= idx <= expected_count and analysis:
-                results[idx] = analysis
-    return results
-
-
-def format_fallback_message(item: dict[str, Any]) -> str:
-    title = item.get("title", "Market Update").strip()
-    link = (item.get("link") or "").strip()
-    link_line = f"\n🔗 [Source]({link})" if link else ""
-    return (
-        f"🚨 *Kairalz Market News Alert*\n\n"
-        f"📰 *Headline:* {title}\n"
-        f"⚠️ _AI analysis தற்காலிகமாக கிடைக்கவில்லை._"
-        f"{link_line}"
-    )
-
-
-def format_ai_message(item: dict[str, Any], analysis: str) -> str:
+def format_message(item: dict[str, Any], analysis: str) -> str:
     link = (item.get("link") or "").strip()
     link_line = f"\n🔗 [Source]({link})" if link else ""
     return f"🚨 *Kairalz Market News Alert*\n\n{analysis}{link_line}"
@@ -291,51 +265,12 @@ def send_telegram_message(bot_token: str, chat_id: str, text: str) -> bool:
         return False
 
 
-def process_news_batches(
-    client: genai.Client,
-    new_items: list[dict[str, Any]],
-    seen_ids: list[str],
-    seen_set: set[str],
-    send_telegram_fn,
-    save_state_fn,
-) -> None:
-    for batch_start in range(0, len(new_items), BATCH_SIZE):
-        batch = new_items[batch_start : batch_start + BATCH_SIZE]
-        prompt = build_batch_prompt(batch)
-
-        analyses_by_idx: dict[int, str] = {}
-        try:
-            raw_response = call_gemini_with_retry(client, prompt, max_attempts=MAX_AI_ATTEMPTS)
-            if raw_response:
-                analyses_by_idx = parse_batch_response(raw_response, len(batch))
-        except Exception as exc:
-            print(f"[Batch] Non-transient Gemini error: {exc}. Falling back to headline + link.")
-
-        for offset, item in enumerate(batch, start=1):
-            item_id = item["id"]
-            if item_id in seen_set:
-                continue
-
-            analysis = analyses_by_idx.get(offset)
-            msg = format_ai_message(item, analysis) if analysis else format_fallback_message(item)
-
-            if send_telegram_fn(msg):
-                seen_ids.append(item_id)
-                seen_set.add(item_id)
-                save_state_fn()
-                print(f"[Sent] {item.get('title', item_id)}")
-
-        if batch_start + BATCH_SIZE < len(new_items):
-            time.sleep(INTER_BATCH_SLEEP_SEC)
-
-
 def main() -> None:
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-    if not gemini_key or not bot_token or not chat_id:
-        raise RuntimeError("Missing required env vars: GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, or TELEGRAM_CHAT_ID")
+    if not bot_token or not chat_id:
+        raise RuntimeError("Missing required env vars: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
 
     seen_ids, seen_set = load_state()
     fetched_items = fetch_rss_items()
@@ -348,16 +283,19 @@ def main() -> None:
         print("[Tracker] No new items found. Exiting cleanly.")
         return
 
-    client = create_gemini_client(gemini_key)
-    process_news_batches(
-        client=client,
-        new_items=new_items,
-        seen_ids=seen_ids,
-        seen_set=seen_set,
-        send_telegram_fn=lambda m: send_telegram_message(bot_token, chat_id, m),
-        save_state_fn=lambda: save_state(seen_ids),
-    )
-    print("[Tracker] Run completed.")
+    for item in new_items:
+        item_id = item["id"]
+        analysis = analyze_news_locally(item)
+        msg = format_message(item, analysis)
+
+        if send_telegram_message(bot_token, chat_id, msg):
+            seen_ids.append(item_id)
+            seen_set.add(item_id)
+            save_state(seen_ids)
+            print(f"[Sent] {item.get('title', item_id)}")
+        time.sleep(SEND_DELAY_SEC)
+
+    print("[Tracker] Run completed cleanly.")
 
 
 if __name__ == "__main__":
