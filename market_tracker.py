@@ -1,11 +1,12 @@
 import json
+import os
 import random
 import time
 from typing import Any
 from google import genai
 from google.genai import types
 
-# Update this list with models available to your API key (primary first, then fallbacks)
+# உங்க account-ல available இருக்குற models-ஐ மட்டும் போடுங்க
 MODELS = ["gemini-3.8-flash", "gemini-2.5-flash-lite"]
 
 TRANSIENT_ERRORS = (
@@ -27,7 +28,7 @@ INTER_BATCH_SLEEP_SEC = 1.5
 def create_gemini_client(api_key: str) -> genai.Client:
     return genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=45_000),  # 45 seconds per request
+        http_options=types.HttpOptions(timeout=45_000),  # 45 வினாடி timeout
     )
 
 
@@ -36,7 +37,7 @@ def call_gemini_with_retry(
     prompt: str,
     max_attempts: int = MAX_AI_ATTEMPTS,
 ) -> str:
-    """Tries configured models with exponential backoff on transient errors."""
+    """503 / timeout போன்ற தற்காலிக எரர்களுக்கு retry + fallback model பயன்படுத்தும்."""
     for model in MODELS:
         for attempt in range(max_attempts):
             try:
@@ -50,7 +51,6 @@ def call_gemini_with_retry(
             except Exception as exc:
                 err_str = str(exc)
                 if not any(token in err_str for token in TRANSIENT_ERRORS):
-                    # Non-transient error (e.g., invalid API key or bad request)
                     raise
                 wait_sec = (2 ** attempt) * 3 + random.uniform(0.2, 1.2)
                 print(
@@ -63,7 +63,6 @@ def call_gemini_with_retry(
 
 
 def build_batch_prompt(items: list[dict[str, Any]]) -> str:
-    """Builds a single prompt for up to BATCH_SIZE items so multiple items are analyzed in one call."""
     formatted_items = []
     for idx, item in enumerate(items, start=1):
         formatted_items.append(
@@ -85,7 +84,6 @@ def build_batch_prompt(items: list[dict[str, Any]]) -> str:
 
 
 def parse_batch_response(raw_text: str, expected_count: int) -> dict[int, str]:
-    """Extracts a {1-based index: analysis_text} map from Gemini's JSON response."""
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
@@ -114,7 +112,6 @@ def parse_batch_response(raw_text: str, expected_count: int) -> dict[int, str]:
 
 
 def format_fallback_message(item: dict[str, Any]) -> str:
-    """Last-resort alert when AI analysis fails after all retries."""
     title = item.get("title", "Market Update").strip()
     link = (item.get("link") or "").strip()
     link_line = f"\n🔗 [Source]({link})" if link else ""
@@ -140,7 +137,6 @@ def process_news_batches(
     send_telegram_fn,
     save_state_fn,
 ) -> None:
-    """Processes news in batches of 5, retries AI up to 3 times, and falls back to headline + link."""
     for batch_start in range(0, len(new_items), BATCH_SIZE):
         batch = new_items[batch_start : batch_start + BATCH_SIZE]
         prompt = build_batch_prompt(batch)
@@ -159,10 +155,7 @@ def process_news_batches(
                 continue
 
             analysis = analyses_by_idx.get(offset)
-            if analysis:
-                msg = format_ai_message(item, analysis)
-            else:
-                msg = format_fallback_message(item)
+            msg = format_ai_message(item, analysis) if analysis else format_fallback_message(item)
 
             if send_telegram_fn(msg):
                 seen_ids.append(item_id)
