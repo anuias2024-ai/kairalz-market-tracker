@@ -109,7 +109,7 @@ News Title: {item["title"]}
 News Summary: {item["summary"]}
 """
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.8-flash",
         contents=prompt,
     )
     return (response.text or "").strip()
@@ -163,7 +163,7 @@ Morning Feed Headlines:
 {snippets}
 """
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.8-flash",
         contents=prompt,
     )
     return (response.text or "").strip()
