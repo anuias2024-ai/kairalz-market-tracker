@@ -171,4 +171,4 @@ def process_news_batches(
                 print(f"[Sent] {item.get('title', item_id)}")
 
         if batch_start + BATCH_SIZE < len(new_items):
-            time.sleep(INTER_BATCH_SLEEP_SEC)v
+            time.sleep(INTER_BATCH_SLEEP_SEC)
