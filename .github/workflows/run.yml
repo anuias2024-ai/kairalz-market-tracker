@@ -1,0 +1,31 @@
+name: Kairalz Markets Live Tracker
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Run Market Tracker
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python market_tracker.py
+      - name: Save Seen News History
+        run: |
+          git config user.name "KairalzBot"
+          git config user.email "bot@users.noreply.github.com"
+          git add seen_news.json || true
+          git commit -m "Update seen news" || exit 0
+          git push
