@@ -14,7 +14,9 @@ Env vars:
   DATE_OVERRIDE=YYYY-MM-DD               -> optional, test a different day
   DRY_RUN=1                              -> print only, do not send
 """
+import gzip
 import html
+import http.cookiejar
 import json
 import os
 import re
@@ -57,6 +59,26 @@ QUOTES = [
     ("Nikkei 225", "^N225"),
     ("Hang Seng", "^HSI"),
 ]
+
+# Indian indices: previous session close (Yahoo Finance)
+INDIA_QUOTES = [
+    ("Nifty 50", "^NSEI"),
+    ("Bank Nifty", "^NSEBANK"),
+    ("Sensex", "^BSESN"),
+    ("India VIX", "^INDIAVIX"),
+]
+
+# foreign-market stories are not useful for an Indian trader
+FOREIGN_RE = re.compile(
+    r"\((?:NYSE|NASDAQ|LON|TSE|TSX|ASX|NYSEARCA|NYSEAMERICAN)\s*:|simply wall st|"
+    r"\b(?:nasdaq|nyse|wall street|u\.?s\.? ipo|hong kong|london|saudi|tadawul|kospi|singapore|sec filing)\b",
+    re.I,
+)
+NEAR_TERM_RE = re.compile(
+    r"\b(today|tomorrow|next week|this week|record dates?|dec(?:ember)?\.?\s*\d{1,2}|"
+    r"jan(?:uary)?\.?\s*\d{1,2})\b",
+    re.I,
+)
 
 CORP_QUERIES = [
     "dividend record date India stock",
@@ -143,9 +165,9 @@ def fetch_quote(symbol: str):
         return None
 
 
-def build_global_lines() -> list[str]:
+def build_global_lines(quotes=None) -> list[str]:
     lines = []
-    for label, symbol in QUOTES:
+    for label, symbol in (quotes or QUOTES):
         q = fetch_quote(symbol)
         if not q:
             continue
@@ -229,10 +251,6 @@ def gift_from_news():
         level = parse_level(m.group(1))
         if level:
             return {"level": level, "source": "news headline", "headline": it["title"]}
-    # no level in any headline -> show the newest headline only
-    for it in items:
-        if re.search(r"gift\s*nifty", it["title"], re.I):
-            return {"level": None, "source": "news headline", "headline": it["title"]}
     return None
 
 
@@ -259,12 +277,16 @@ def collect_corporate() -> dict[str, list[str]]:
             if key in seen:
                 continue
             seen.add(key)
+            if FOREIGN_RE.search(title):
+                continue
             low = title.lower()
             for label, kws in CORP_CATEGORIES:
                 if any(k in low for k in kws):
                     if len(buckets[label]) < MAX_PER_CATEGORY:
                         buckets[label].append(title)
                     break
+    for label in buckets:
+        buckets[label].sort(key=lambda t: 0 if NEAR_TERM_RE.search(t) else 1)  # stable sort
     return {k: v for k, v in buckets.items() if v}
 
 
@@ -313,6 +335,160 @@ def gemini_summarize(corp: dict[str, list[str]]) -> str | None:
 
 
 # --------------------------------------------------------------------------
+# NSE official corporate actions: dividend / split / bonus with real dates
+# (may be blocked on GitHub servers -> then we fall back to news headlines)
+# --------------------------------------------------------------------------
+def _nse_opener():
+    jar = http.cookiejar.CookieJar()
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    op.addheaders = [
+        ("User-Agent", UA),
+        ("Accept", "application/json, text/plain, */*"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        ("Referer", "https://www.nseindia.com/"),
+    ]
+    try:
+        op.open("https://www.nseindia.com/", timeout=15).read(1000)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[NSE] cookie warm-up failed: {str(exc)[:100]}")
+        return None
+    return op
+
+
+def _nse_date(v):
+    v = (v or "").strip()
+    if not v or v == "-":
+        return None
+    for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(v, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _money(x: str) -> str:
+    if "." in x:
+        x = x.rstrip("0").rstrip(".")
+    return f"₹{x}"
+
+
+def classify_action(subject: str):
+    low = subject.lower()
+    if "dividend" in low:
+        m = re.search(r"(?:rs\.?|re\.?|₹)\s*(\d+(?:\.\d+)?)", subject, re.I)
+        kind = re.search(r"\b(interim|final|special)\b", low)
+        label = (kind.group(1).capitalize() + " dividend") if kind else "Dividend"
+        return "dividend", (f"{label} {_money(m.group(1))}/share" if m else subject)
+    if re.search(r"split|sub-?\s?division", low):
+        m = re.search(r"from\s*(?:rs\.?|re\.?|₹)\s*([\d.]+)\D+?to\s*(?:rs\.?|re\.?|₹)\s*([\d.]+)", subject, re.I)
+        return "split", (f"Face value {_money(m.group(1))} → {_money(m.group(2))}" if m else subject)
+    if "bonus" in low:
+        m = re.search(r"(\d+)\s*:\s*(\d+)", subject)
+        return "bonus", (f"Bonus {m.group(1)}:{m.group(2)}" if m else subject)
+    if "rights" in low:
+        m = re.search(r"(\d+)\s*:\s*(\d+)", subject)
+        pr = re.search(r"premium[^\d]{0,12}(\d+(?:\.\d+)?)", subject, re.I)
+        txt = "Rights" + (f" {m.group(1)}:{m.group(2)}" if m else "")
+        return "rights", txt + (f", premium {_money(pr.group(1))}" if pr else "")
+    if re.search(r"buy\s?-?back", low):
+        return "buyback", subject
+    if re.search(r"demerger|de-merger|amalgamation|merger|scheme of arrangement|spin", low):
+        return "merger", subject
+    if re.search(r"annual general meeting|\bagm\b|\begm\b|extra.?ordinary general", low):
+        return "agm", subject
+    return None, ""
+
+
+def fetch_nse_actions(today: date, days_ahead: int = 7):
+    """Dividend / split / bonus with ex-date and record date. Returns None if NSE is not reachable."""
+    op = _nse_opener()
+    if op is None:
+        return None
+    end = today + timedelta(days=days_ahead)
+    url = (
+        "https://www.nseindia.com/api/corporates-corporateActions?index=equities"
+        f"&from_date={today.strftime('%d-%m-%Y')}&to_date={end.strftime('%d-%m-%Y')}"
+    )
+    try:
+        raw = op.open(url, timeout=25).read()
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        data = json.loads(raw.decode("utf-8", "ignore"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[NSE] corporate actions failed: {str(exc)[:120]}")
+        return None
+    if not isinstance(data, list):
+        print(f"[NSE] unexpected response type: {type(data).__name__}")
+        return None
+    print(f"[NSE] {len(data)} raw corporate action rows")
+
+    out, seen, unclassified = [], set(), set()
+    for r in data:
+        if not isinstance(r, dict):
+            continue
+        subject = str(r.get("subject") or r.get("purpose") or "")
+        kind, detail = classify_action(subject)
+        if not kind:
+            if subject:
+                unclassified.add(subject[:60])
+            continue
+        ex = _nse_date(r.get("exDate"))
+        rec = _nse_date(r.get("recDate") or r.get("recordDate"))
+        anchor = ex or rec
+        if not anchor or not (today <= anchor <= end):
+            continue
+        sym = str(r.get("symbol") or "").strip()
+        comp = str(r.get("comp") or r.get("companyName") or r.get("company") or sym).strip()
+        key = (sym, kind, detail, ex)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"symbol": sym, "company": comp, "type": kind, "detail": detail, "ex": ex, "rec": rec})
+    if unclassified:
+        print(f"[NSE] not shown (other types), e.g.: {sorted(unclassified)[:8]}")
+    if data and not out:
+        first = data[0] if isinstance(data[0], dict) else {}
+        print(f"[NSE] 0 usable rows. Field names seen: {list(first.keys())[:15]}")
+        print(f"[NSE] sample subject: {str(first.get('subject') or first.get('purpose'))[:100]} | exDate: {first.get('exDate')}")
+    out.sort(key=lambda a: (a["ex"] or a["rec"], a["company"]))
+    return out
+
+
+def format_actions(actions: list[dict], today: date) -> list[str]:
+    esc = html.escape
+
+    def d(x):
+        if not x:
+            return "—"
+        return x.strftime("%d %b") + (" (இன்று)" if x == today else "")
+
+    groups = [
+        ("dividend", "💰 <b>Dividend (Ex-date வரிசை)</b>", 15),
+        ("split", "✂️ <b>Stock Split</b>", 8),
+        ("bonus", "🎁 <b>Bonus</b>", 8),
+        ("rights", "📑 <b>Rights Issue</b>", 8),
+        ("buyback", "🔁 <b>Buyback</b>", 8),
+        ("merger", "🔀 <b>Merger / Demerger</b>", 8),
+        ("agm", "🗓 <b>AGM / EGM</b>", 6),
+    ]
+    parts = []
+    for kind, title, limit in groups:
+        rows = [a for a in actions if a["type"] == kind]
+        if not rows:
+            continue
+        lines = [
+            f"• {esc(a['company'])} ({esc(a['symbol'])}) – {esc(a['detail'])}\n"
+            f"   Ex-date: {d(a['ex'])} | Record date: {d(a['rec'])}"
+            for a in rows[:limit]
+        ]
+        if len(rows) > limit:
+            lines.append(f"… +{len(rows) - limit} மேலும்")
+        parts.append(title + "\n" + "\n".join(lines))
+    return parts
+
+
+# --------------------------------------------------------------------------
 # message
 # --------------------------------------------------------------------------
 def build_message(now: datetime) -> str:
@@ -354,34 +530,49 @@ def build_message(now: datetime) -> str:
     if closed:
         return "\n\n".join(parts)
 
+    # India (previous close) + GIFT Nifty
+    india = build_global_lines(INDIA_QUOTES)
+    gift = get_gift_nifty()
+    if gift and gift.get("level"):
+        india.insert(0, f"🇮🇳 GIFT Nifty: ~{gift['level']:,.0f} ({gift['source']})")
+    else:
+        india.insert(0, "🇮🇳 GIFT Nifty: தானியங்கி தகவல் கிடைக்கவில்லை")
+    parts.append("🇮🇳 <b>இந்தியா (நேற்றைய close)</b>\n" + "\n".join(esc(x) for x in india))
+
     # global cues
     gl = build_global_lines()
-    gift = get_gift_nifty()
-    cue_block = []
-    if gift:
-        if gift["level"]:
-            cue_block.append(f"🇮🇳 GIFT Nifty: ~{gift['level']:,.0f} ({esc(gift['source'])})")
-        else:
-            cue_block.append(f"🇮🇳 GIFT Nifty: {esc(gift['headline'])}")
-    cue_block.extend(esc(x) for x in gl)
-    if cue_block:
-        parts.append("🌍 <b>Global Cues</b>\n" + "\n".join(cue_block))
+    if gl:
+        parts.append("🌍 <b>Global Cues</b>\n" + "\n".join(esc(x) for x in gl))
     else:
         parts.append("🌍 Global Cues: இன்று டேட்டா கிடைக்கவில்லை.")
 
-    # corporate headlines
+    # dividend / split / bonus: NSE official data (with dates + amounts)
+    actions = fetch_nse_actions(today, days_ahead=7)
+    if actions:
+        blocks = format_actions(actions, today)
+        if blocks:
+            parts.append("\n\n".join(blocks))
+            parts.append("ℹ️ Source: NSE (அடுத்த 7 நாள்). Record date / Ex-date மாற்றம் வரலாம்.")
+        else:
+            parts.append("💰 அடுத்த 7 நாளில் Dividend / Split / Bonus / Rights / Buyback நிகழ்வுகள் எதுவும் இல்லை (NSE).")
+
+    # IPO / board meeting (and dividend headlines if NSE data is not available)
     corp = collect_corporate()
+    if actions is not None:
+        corp.pop("💰 Dividend / Bonus / Split", None)
+    else:
+        parts.append("⚠️ NSE official data கிடைக்கவில்லை (server block ஆக இருக்கலாம்). செய்தித் தலைப்புகள் மட்டும் கீழே.")
     if corp:
         summary = gemini_summarize(corp)
         if summary:
-            parts.append("📰 <b>Dividend / IPO / Board Meeting</b>\n" + esc(summary))
+            parts.append("📰 <b>செய்தித் தலைப்புகள்</b>\n" + esc(summary))
         else:
             blocks = []
             for label, titles in corp.items():
                 blocks.append(f"<b>{esc(label)}</b>\n" + "\n".join(f"• {esc(t)}" for t in titles))
             parts.append("\n\n".join(blocks))
-        parts.append("ℹ️ இவை செய்தித் தலைப்புகள் மட்டுமே. Dividend / IPO தேதிகளை NSE/BSE-ல் உறுதிப்படுத்திக்கோங்க.")
-    else:
+        parts.append("ℹ️ இவை செய்தித் தலைப்புகள் மட்டுமே. தேதிகளை NSE/BSE-ல் உறுதிப்படுத்திக்கோங்க.")
+    elif actions is None:
         parts.append("📰 Dividend / IPO / Board Meeting: கடந்த 2 நாளில் செய்தி கிடைக்கவில்லை.")
 
     return "\n\n".join(parts)
