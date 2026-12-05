@@ -60,6 +60,8 @@ OFFICIAL_SKIP_PATTERNS = (
     "prosecution", "conviction", "recovery certificate", "attachment of",
     "weekly statistical supplement", "bulletin", "tender", "auction",
     "treasury bills", "money market operations", "reserve money", "show cause",
+    "cooperative bank", "co-operative bank", "sovereign gold bond", "floating rate bond",
+    "premature redemption",
 )
 
 MARKET_KEYWORDS = (
@@ -380,6 +382,93 @@ def prepare_translations(items: list[dict[str, Any]]) -> None:
     print(f"[Translate] {done}/{len(items)} translated")
 
 
+def extract_body(page: str) -> str:
+    page = re.sub(r"(?is)<(script|style|noscript|header|footer|nav|form)[^>]*>.*?</\1>", " ", page)
+    page = re.sub(r"(?i)<(br|/p|/div|/li|/tr|/td|/h\d)[^>]*>", "\n", page)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", page))
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.split("\n")]
+    return " ".join(ln for ln in lines if len(ln) >= 60)[:1500]
+
+
+def fetch_body(item: dict[str, Any]) -> str:
+    """Download the article / press-release page and keep the main text (best effort)."""
+    link = (item.get("link") or "").strip()
+    if not link or item["source"].startswith("Google News"):
+        return ""
+    try:
+        req = urllib.request.Request(link, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read(600_000).decode("utf-8", "ignore")
+        return extract_body(raw)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Body] {item['source']}: {str(exc)[:80]}")
+        return ""
+
+
+def explain_with_gemini(items: list[dict[str, Any]]) -> None:
+    """ONE Gemini call for all new items: Tamil explanation + impact + importance."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key or not items:
+        return
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    payload = [
+        {"source": it["source"], "title": it["title"], "text": (it.get("body") or it["summary"])[:1200]}
+        for it in items
+    ]
+    prompt = (
+        "You are a news editor for an Indian stock-market trader. For EACH item below write a clear "
+        "explanation in simple spoken Tamil. Use ONLY the information in 'title' and 'text'. "
+        "NEVER invent numbers, dates, names or causes. If the text does not say enough, say that briefly.\n"
+        "Keep in English: company names, Nifty, Sensex, Bank Nifty, IPO, dividend, bonus, split, record date, "
+        "crude oil, Brent, RBI, SEBI, NSE, BSE, FII, FPI, DII, F&O, repo rate, CRR, SLR, bps.\n"
+        "Return ONLY a JSON array with the same number of objects in the same order. Each object:\n"
+        '{"title_ta": "short Tamil headline", '
+        '"what": "2-3 simple Tamil sentences: what exactly happened, with the key numbers and dates that are in the '
+        'text (for example old rate -> new rate)", '
+        '"impact": "1-2 Tamil sentences: who is affected and how, ONLY if the text supports it, otherwise empty string", '
+        '"positive": ["sectors or companies likely to benefit, only if clearly supported, otherwise empty list"], '
+        '"negative": ["sectors or companies likely to be hurt, only if clearly supported, otherwise empty list"], '
+        '"importance": "high | medium | low"}\n'
+        "importance: high = can move the market or many investors (rates, SEBI/RBI rules for markets, big company "
+        "results, war or oil shocks); low = routine or administrative, or about one small entity.\n\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+        }
+    ).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = re.sub(r"^```(?:json)?|```$", "", text).strip()
+        out = json.loads(text)
+        if not isinstance(out, list) or len(out) != len(items):
+            print("[Gemini] unexpected response shape")
+            return
+        for it, o in zip(items, out):
+            if not isinstance(o, dict) or not (o.get("what") or "").strip():
+                continue
+            it["ai"] = {
+                "what": o["what"].strip(),
+                "impact": (o.get("impact") or "").strip(),
+                "positive": [str(x) for x in (o.get("positive") or []) if str(x).strip()],
+                "negative": [str(x) for x in (o.get("negative") or []) if str(x).strip()],
+                "importance": str(o.get("importance") or "").strip().lower(),
+            }
+            it["ta_title"] = (o.get("title_ta") or "").strip() or None
+        print(f"[Gemini] explained {sum(1 for it in items if it.get('ai'))}/{len(items)} items")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Gemini] explain failed ({model}): {str(exc)[:150]}")
+
+
 def short_summary(title: str, summary: str) -> str:
     s = summary.strip()
     if not s:
@@ -525,28 +614,43 @@ def format_message(item: dict[str, Any]) -> str:
     esc = html.escape
     title = item["title"]
     ta_title = item.get("ta_title")
-    ta_sum = item.get("ta_summary") or ""
+    ai = item.get("ai") or {}
 
-    lines = ["🚨 <b>Kairalz Market News</b>", f"📌 <b>Category:</b> {esc(get_category(item))}", ""]
-    if ta_title:
-        lines.append(f"📰 <b>{esc(ta_title)}</b>")
-        if ta_sum:
-            lines.append(esc(ta_sum))
+    lines = ["🚨 <b>Kairalz Market News</b>", f"📌 <b>Category:</b> {esc(get_category(item))}"]
+    if ai.get("importance") in ("high", "medium"):
+        lines[-1] += "  |  " + ("🔴 High" if ai["importance"] == "high" else "🟡 Medium")
+    lines.append("")
+    lines.append(f"📰 <b>{esc(ta_title)}</b>" if ta_title else "📰 (தமிழாக்கம் கிடைக்கவில்லை)")
+
+    if ai:
+        lines.append("")
+        lines.append(esc(ai["what"]))
+        if ai.get("impact"):
+            lines.append("")
+            lines.append(f"💡 <b>தாக்கம்:</b> {esc(ai['impact'])}")
     else:
-        lines.append("📰 (தமிழாக்கம் கிடைக்கவில்லை)")
+        body = (item.get("body") or item.get("summary") or "").strip()
+        if body:
+            lines.append("")
+            lines.append(f"📄 <i>{esc(body[:350])}{'…' if len(body) > 350 else ''}</i>")
+
     lines.append("")
     lines.append(f"🇬🇧 <i>{esc(title)}</i>")
 
-    pos, neg = get_sectors(item)
+    pos, neg = ai.get("positive", []), ai.get("negative", [])
+    basis = "AI"
+    if not pos and not neg:
+        pos, neg = get_sectors(item)
+        basis = "keyword"
     lines.append("")
     if pos or neg:
         if pos:
             lines.append(f"✅ <b>Positive:</b> {esc(' | '.join(pos))}")
         if neg:
             lines.append(f"⚠️ <b>Negative:</b> {esc(' | '.join(neg))}")
-        lines.append("<i>(keyword அடிப்படையிலான கணிப்பு, முதலீட்டு ஆலோசனை அல்ல)</i>")
+        lines.append(f"<i>({basis} அடிப்படையிலான கணிப்பு, முதலீட்டு ஆலோசனை அல்ல)</i>")
     else:
-        lines.append("📊 <b>Sector impact:</b> இந்த செய்தியில் தெளிவான திசை (ஏற்றம்/இறக்கம்) இல்லை, அதனால் தனியாக sector சொல்லவில்லை.")
+        lines.append("📊 <b>Sector impact:</b> இந்த செய்தியில் தெளிவான sector தாக்கம் இல்லை.")
 
     link = (item.get("link") or "").strip()
     if link:
@@ -598,7 +702,25 @@ def main() -> None:
     if not new_items:
         return
 
-    prepare_translations(new_items)
+    for it in new_items:
+        it["body"] = fetch_body(it)
+    explain_with_gemini(new_items)
+
+    if os.environ.get("SKIP_LOW_IMPORTANCE", "1") == "1":
+        keep = []
+        for it in new_items:
+            if (it.get("ai") or {}).get("importance") == "low":
+                print(f"[Skip-low] {it['title']}")
+                if not dry:
+                    seen_ids.append(it["id"])
+                    seen_set.add(it["id"])
+                continue
+            keep.append(it)
+        if not dry and len(keep) != len(new_items):
+            save_state(seen_ids)
+        new_items = keep
+
+    prepare_translations([it for it in new_items if not it.get("ta_title")])
 
     for item in new_items:
         msg = format_message(item)
