@@ -43,6 +43,10 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
+          # Free Google Translate often blocks GitHub servers. If Tamil translation
+          # fails, remove the "#" below. It is then used ONLY for translation,
+          # 1 call per run (not per news item).
+          # GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python market_tracker.py
 
       - name: Save seen news
