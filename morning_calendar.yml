@@ -1,0 +1,36 @@
+# Save as: .github/workflows/morning_calendar.yml
+name: Morning Calendar
+
+on:
+  schedule:
+    - cron: "45 2 * * *"   # 02:45 UTC = 8:15 AM IST (may run a few minutes late)
+  workflow_dispatch:         # manual run button for testing
+    inputs:
+      date_override:
+        description: "Test date YYYY-MM-DD (optional)"
+        required: false
+        default: ""
+      dry_run:
+        description: "1 = print only, do not send to Telegram"
+        required: false
+        default: "0"
+
+jobs:
+  calendar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run morning calendar
+        run: python morning_calendar.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DATE_OVERRIDE: ${{ github.event.inputs.date_override }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
