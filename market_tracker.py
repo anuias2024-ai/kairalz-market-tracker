@@ -325,12 +325,53 @@ def translate_with(fn, text: str) -> str | None:
     return re.sub(r"\s+", " ", out).strip() if out else None
 
 
+_GEMINI_MODEL_CACHE: dict = {}
+
+
+def resolve_gemini_model(key: str) -> str:
+    """Use GEMINI_MODEL if it exists for this key, otherwise pick the newest Flash model automatically."""
+    if "m" in _GEMINI_MODEL_CACHE:
+        return _GEMINI_MODEL_CACHE["m"]
+    preferred = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip().replace("models/", "")
+    chosen = preferred
+    try:
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+            headers={"x-goog-api-key": key},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            models = json.loads(resp.read().decode("utf-8")).get("models", [])
+        names = [
+            m["name"].replace("models/", "")
+            for m in models
+            if "generateContent" in (m.get("supportedGenerationMethods") or [])
+        ]
+        if preferred not in names:
+            cands = [
+                n for n in names
+                if "flash" in n and not re.search(r"image|tts|live|audio|embedding|robotics|computer|thinking|exp|preview", n)
+            ]
+
+            def ver(n: str) -> float:
+                m = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+                return float(m.group(1)) if m else 0.0
+
+            cands.sort(key=lambda n: (ver(n), "lite" not in n), reverse=True)
+            if cands:
+                chosen = cands[0]
+        print(f"[Gemini] using model: {chosen}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Gemini] could not list models ({str(exc)[:80]}), using {chosen}")
+    _GEMINI_MODEL_CACHE["m"] = chosen
+    return chosen
+
+
 def gemini_translate(items: list[dict[str, Any]]) -> None:
     """ONE Gemini call for all pending items (only if GEMINI_API_KEY is set)."""
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key or not items:
         return
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    model = resolve_gemini_model(key)
     payload_items = [
         {"title": it["title"], "summary": short_summary(it["title"], it["summary"])} for it in items
     ]
@@ -357,7 +398,7 @@ def gemini_translate(items: list[dict[str, Any]]) -> None:
         )
         with urllib.request.urlopen(req, timeout=40) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
         text = re.sub(r"^```(?:json)?|```$", "", text).strip()
         out = json.loads(text)
         if not isinstance(out, list) or len(out) != len(items):
@@ -464,7 +505,7 @@ def explain_with_gemini(items: list[dict[str, Any]]) -> None:
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key or not items:
         return
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    model = resolve_gemini_model(key)
     payload = [
         {"source": it["source"], "title": it["title"], "text": (it.get("body") or it["summary"])[:1200]}
         for it in items
@@ -501,7 +542,7 @@ def explain_with_gemini(items: list[dict[str, Any]]) -> None:
         )
         with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
         text = re.sub(r"^```(?:json)?|```$", "", text).strip()
         out = json.loads(text)
         if not isinstance(out, list) or len(out) != len(items):
