@@ -53,6 +53,15 @@ SKIP_TITLE_PATTERNS = (
     "how many do you own",
 )
 
+# RBI / SEBI routine or individual-enforcement notices (not market news).
+# Edit this list freely.
+OFFICIAL_SKIP_PATTERNS = (
+    "notice of demand", "settlement order", "adjudication order", "exemption order",
+    "prosecution", "conviction", "recovery certificate", "attachment of",
+    "weekly statistical supplement", "bulletin", "tender", "auction",
+    "treasury bills", "money market operations", "reserve money", "show cause",
+)
+
 MARKET_KEYWORDS = (
     "nifty", "sensex", "bank nifty", "rbi", "repo", "fii", "fpi", "dii",
     "ipo", "earnings", "q1", "q2", "q3", "q4", "dividend", "sebi",
@@ -190,6 +199,8 @@ def fetch_rss_items() -> list[dict[str, Any]]:
                 continue
             if any(p in title.lower() for p in SKIP_TITLE_PATTERNS):
                 continue
+            if official and any(p in title.lower() for p in OFFICIAL_SKIP_PATTERNS):
+                continue
             if not official and not _MARKET_RE.search(f"{title} {summary}"):
                 continue
 
@@ -249,26 +260,124 @@ def restore_terms(text: str, store: list[str]) -> tuple[str, bool]:
     return text, all_found
 
 
+_google_blocked = False
+
+
 def _gt(text: str) -> str | None:
+    """Google (deep-translator). One failure -> skip Google for the rest of this run."""
+    global _google_blocked
+    if _google_blocked or GoogleTranslator is None:
+        return None
     try:
         return GoogleTranslator(source="en", target="ta").translate(text)
     except Exception as exc:  # noqa: BLE001
-        print(f"[Translate] failed: {exc}")
+        print(f"[Translate/Google] failed, skipping Google for this run: {str(exc)[:120]}")
+        _google_blocked = True
         return None
 
 
-def translate_ta(text: str) -> str | None:
-    if not text or GoogleTranslator is None:
+def _mymemory(text: str) -> str | None:
+    """MyMemory free API (last fallback, small daily limit)."""
+    url = "https://api.mymemory.translated.net/get?" + urllib.parse.urlencode(
+        {"q": text[:480], "langpair": "en|ta"}
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        out = (data.get("responseData") or {}).get("translatedText", "")
+        if not out or out.upper().startswith("MYMEMORY WARNING") or str(data.get("responseStatus")) != "200":
+            return None
+        return html.unescape(out)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Translate/MyMemory] failed: {str(exc)[:120]}")
+        return None
+
+
+def translate_with(fn, text: str) -> str | None:
+    if not text:
         return None
     protected, store = protect_terms(text)
-    out = _gt(protected)
+    out = fn(protected)
     if out:
         out, ok = restore_terms(out, store)
         if ok:
             return re.sub(r"\s+", " ", out).strip()
-        print("[Translate] term placeholder lost -> retrying without protection")
-    out = _gt(text)
+    out = fn(text)
     return re.sub(r"\s+", " ", out).strip() if out else None
+
+
+def gemini_translate(items: list[dict[str, Any]]) -> None:
+    """ONE Gemini call for all pending items (only if GEMINI_API_KEY is set)."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key or not items:
+        return
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    payload_items = [
+        {"title": it["title"], "summary": short_summary(it["title"], it["summary"])} for it in items
+    ]
+    prompt = (
+        "Translate each item below into simple, natural spoken Tamil for an Indian stock-market trader. "
+        "Keep these in English: company names, Nifty, Sensex, Bank Nifty, IPO, dividend, bonus, split, "
+        "record date, crude oil, Brent, RBI, SEBI, NSE, BSE, FII, FPI, DII, F&O, repo rate. "
+        "Translate only what is written; do NOT add facts, dates or numbers. "
+        "Return ONLY a JSON array with exactly the same number of objects, in the same order, "
+        'each like {"title": "...", "summary": "..."} (summary may be empty).\n\n'
+        + json.dumps(payload_items, ensure_ascii=False)
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+        }
+    ).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        )
+        with urllib.request.urlopen(req, timeout=40) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = re.sub(r"^```(?:json)?|```$", "", text).strip()
+        out = json.loads(text)
+        if not isinstance(out, list) or len(out) != len(items):
+            print("[Translate/Gemini] unexpected response shape")
+            return
+        for it, o in zip(items, out):
+            it["ta_title"] = (o.get("title") or "").strip() or None
+            it["ta_summary"] = (o.get("summary") or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Translate/Gemini] failed ({model}): {str(exc)[:150]}")
+
+
+def prepare_translations(items: list[dict[str, Any]]) -> None:
+    """Order: Google (free) -> Gemini (1 batch call, optional) -> MyMemory (last resort)."""
+    for it in items:
+        it["ta_title"] = None
+        it["ta_summary"] = ""
+        it["_sm"] = short_summary(it["title"], it["summary"])
+
+    for it in items:
+        it["ta_title"] = translate_with(_gt, it["title"])
+        if it["ta_title"] and it["_sm"]:
+            it["ta_summary"] = translate_with(_gt, it["_sm"]) or ""
+        if _google_blocked:
+            break
+
+    missing = [it for it in items if not it["ta_title"]]
+    if missing:
+        print(f"[Translate] {len(missing)} item(s) still untranslated -> Gemini batch")
+        gemini_translate(missing)
+
+    for it in items:
+        if not it["ta_title"]:
+            it["ta_title"] = translate_with(_mymemory, it["title"])
+            time.sleep(0.5)
+
+    done = sum(1 for it in items if it["ta_title"])
+    print(f"[Translate] {done}/{len(items)} translated")
 
 
 def short_summary(title: str, summary: str) -> str:
@@ -368,6 +477,20 @@ SECTOR_RULES = [
         "down_neg": "Pharma (the company named in the news)",
     },
     {
+        "trigger": r"\bgold\b",
+        "up": r"\b(surge|surges|jump|jumps|rise|rises|rally|rallies|record|gain|gains|soar|soars)\b",
+        "down": r"\b(fall|falls|drop|drops|slump|slumps|decline|declines|slide|slides|tumble|tumbles)\b",
+        "up_pos": "Gold finance (Muthoot Finance, Manappuram Finance)",
+        "down_neg": "Gold finance (Muthoot Finance, Manappuram Finance)",
+    },
+    {
+        "trigger": r"\btariffs?\b",
+        "up": r"\b(impose|imposes|imposed|hike|hikes|raise|raises|threat|threatens|slaps)\b",
+        "down": r"\b(cut|cuts|ease|eases|removes|scraps|trade deal)\b",
+        "up_neg": "Export-oriented sectors (Textiles, Auto components, Pharma)",
+        "down_pos": "Export-oriented sectors (Textiles, Auto components, Pharma)",
+    },
+    {
         "trigger": r"\b(fii|fpi)\b",
         "up": r"\b(inflow|inflows|buy|buying|bought|net buyers?)\b",
         "down": r"\b(outflow|outflows|sell|selling|sold|dumped|net sellers?)\b",
@@ -401,11 +524,8 @@ def get_sectors(item: dict[str, Any]) -> tuple[list[str], list[str]]:
 def format_message(item: dict[str, Any]) -> str:
     esc = html.escape
     title = item["title"]
-    ta_title = translate_ta(title)
-    ta_sum = ""
-    sm = short_summary(title, item["summary"])
-    if sm:
-        ta_sum = translate_ta(sm) or ""
+    ta_title = item.get("ta_title")
+    ta_sum = item.get("ta_summary") or ""
 
     lines = ["🚨 <b>Kairalz Market News</b>", f"📌 <b>Category:</b> {esc(get_category(item))}", ""]
     if ta_title:
@@ -418,13 +538,15 @@ def format_message(item: dict[str, Any]) -> str:
     lines.append(f"🇬🇧 <i>{esc(title)}</i>")
 
     pos, neg = get_sectors(item)
+    lines.append("")
     if pos or neg:
-        lines.append("")
         if pos:
             lines.append(f"✅ <b>Positive:</b> {esc(' | '.join(pos))}")
         if neg:
             lines.append(f"⚠️ <b>Negative:</b> {esc(' | '.join(neg))}")
         lines.append("<i>(keyword அடிப்படையிலான கணிப்பு, முதலீட்டு ஆலோசனை அல்ல)</i>")
+    else:
+        lines.append("📊 <b>Sector impact:</b> இந்த செய்தியில் தெளிவான திசை (ஏற்றம்/இறக்கம்) இல்லை, அதனால் தனியாக sector சொல்லவில்லை.")
 
     link = (item.get("link") or "").strip()
     if link:
@@ -475,6 +597,8 @@ def main() -> None:
     print(f"[Tracker] {len(new_items)} new items to send.")
     if not new_items:
         return
+
+    prepare_translations(new_items)
 
     for item in new_items:
         msg = format_message(item)
