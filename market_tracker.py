@@ -51,6 +51,9 @@ SKIP_TITLE_PATTERNS = (
     "live updates:",
     "check details",
     "how many do you own",
+    "gold rate today", "gold price today", "silver rate today", "today's gold rate",
+    "petrol price", "diesel price",
+    "weekly winners", "concurrent gainers", "do you own any",
 )
 
 # RBI / SEBI routine or individual-enforcement notices (not market news).
@@ -199,9 +202,10 @@ def fetch_rss_items() -> list[dict[str, Any]]:
 
             if not title:
                 continue
-            if any(p in title.lower() for p in SKIP_TITLE_PATTERNS):
+            low_title = title.lower().replace("\u2019", "'")
+            if any(p in low_title for p in SKIP_TITLE_PATTERNS):
                 continue
-            if official and any(p in title.lower() for p in OFFICIAL_SKIP_PATTERNS):
+            if official and any(p in low_title for p in OFFICIAL_SKIP_PATTERNS):
                 continue
             if not official and not _MARKET_RE.search(f"{title} {summary}"):
                 continue
@@ -278,17 +282,29 @@ def _gt(text: str) -> str | None:
         return None
 
 
+_mm_exhausted = False
+
+
 def _mymemory(text: str) -> str | None:
-    """MyMemory free API (last fallback, small daily limit)."""
-    url = "https://api.mymemory.translated.net/get?" + urllib.parse.urlencode(
-        {"q": text[:480], "langpair": "en|ta"}
-    )
+    """MyMemory free API. Set MYMEMORY_EMAIL (any real email) for a bigger daily limit."""
+    global _mm_exhausted
+    if _mm_exhausted:
+        return None
+    params = {"q": text[:480], "langpair": "en|ta"}
+    email = os.environ.get("MYMEMORY_EMAIL", "").strip()
+    if email:
+        params["de"] = email
+    url = "https://api.mymemory.translated.net/get?" + urllib.parse.urlencode(params)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         out = (data.get("responseData") or {}).get("translatedText", "")
-        if not out or out.upper().startswith("MYMEMORY WARNING") or str(data.get("responseStatus")) != "200":
+        if out.upper().startswith("MYMEMORY WARNING"):
+            print("[Translate/MyMemory] daily free limit reached")
+            _mm_exhausted = True
+            return None
+        if not out or str(data.get("responseStatus")) != "200":
             return None
         return html.unescape(out)
     except Exception as exc:  # noqa: BLE001
@@ -382,12 +398,50 @@ def prepare_translations(items: list[dict[str, Any]]) -> None:
     print(f"[Translate] {done}/{len(items)} translated")
 
 
-def extract_body(page: str) -> str:
-    page = re.sub(r"(?is)<(script|style|noscript|header|footer|nav|form)[^>]*>.*?</\1>", " ", page)
-    page = re.sub(r"(?i)<(br|/p|/div|/li|/tr|/td|/h\d)[^>]*>", "\n", page)
-    text = html.unescape(re.sub(r"<[^>]+>", " ", page))
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.split("\n")]
-    return " ".join(ln for ln in lines if len(ln) >= 60)[:1500]
+def _clean_text(raw: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw or ""))).strip()
+
+
+def _meta_description(page: str) -> str:
+    pats = (
+        r'<meta[^>]+property=["\']og:description["\'][^>]*content=["\']([^"\']+)',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*property=["\']og:description["\']',
+        r'<meta[^>]+name=["\']description["\'][^>]*content=["\']([^"\']+)',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*name=["\']description["\']',
+    )
+    for pat in pats:
+        m = re.search(pat, page, re.I)
+        if m:
+            return _clean_text(m.group(1))
+    return ""
+
+
+_JUNK_PARA = re.compile(r"subscribe|sign in|log in|also read|read more|follow us|advertisement|cookie", re.I)
+
+
+def extract_body(page: str, official: bool = False) -> str:
+    """Clean article text: meta description + real sentences from <p> tags.
+    Menu / 'related headlines' blocks are ignored."""
+    desc = _meta_description(page)
+    stripped = re.sub(r"(?is)<(script|style|noscript|header|footer|nav|aside|form)[^>]*>.*?</\1>", " ", page)
+    paras = []
+    for raw in re.findall(r"(?is)<p[^>]*>(.*?)</p>", stripped):
+        t = _clean_text(raw)
+        if len(t) >= 70 and re.search(r"[.!?]", t) and not _JUNK_PARA.search(t):
+            paras.append(t)
+    text = " ".join(paras)
+    if not text and official:
+        # RBI / SEBI pages are plain tables: use long lines
+        spaced = re.sub(r"(?i)<(br|/p|/div|/li|/tr|/td|/h\d)[^>]*>", "\n", stripped)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in _clean_text_keep_lines(spaced)]
+        text = " ".join(ln for ln in lines if len(ln) >= 60)
+    if desc and desc[:60].lower() not in text.lower():
+        text = f"{desc} {text}"
+    return text.strip()[:1500]
+
+
+def _clean_text_keep_lines(raw: str) -> list[str]:
+    return html.unescape(re.sub(r"<[^>]+>", " ", raw)).split("\n")
 
 
 def fetch_body(item: dict[str, Any]) -> str:
@@ -399,7 +453,7 @@ def fetch_body(item: dict[str, Any]) -> str:
         req = urllib.request.Request(link, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = resp.read(600_000).decode("utf-8", "ignore")
-        return extract_body(raw)
+        return extract_body(raw, official=bool(item.get("official")))
     except Exception as exc:  # noqa: BLE001
         print(f"[Body] {item['source']}: {str(exc)[:80]}")
         return ""
@@ -467,6 +521,55 @@ def explain_with_gemini(items: list[dict[str, Any]]) -> None:
         print(f"[Gemini] explained {sum(1 for it in items if it.get('ai'))}/{len(items)} items")
     except Exception as exc:  # noqa: BLE001
         print(f"[Gemini] explain failed ({model}): {str(exc)[:150]}")
+
+
+_NUM_RE = re.compile(r"(\d|%|₹|\brs\.?\s?\d|\bbps\b|per cent|crore|billion|million)", re.I)
+_VERB_RE = re.compile(
+    r"\b(rais\w*|cut\w*|hike\w*|lower\w*|approv\w*|announc\w*|ban\w*|fine\w*|penal\w*|order\w*|target|"
+    r"upside|surg\w*|fall\w*|fell|drop\w*|jump\w*|ris\w*|rose|gain\w*|loss\w*|profit|revenue|dividend|"
+    r"bonus|split|ipo|launch\w*|merg\w*|acqui\w*|stake|deal|impose\w*|restrict\w*)\b",
+    re.I,
+)
+
+
+def key_sentences(title: str, summary: str, body: str, n: int = 2, max_chars: int = 380) -> list[str]:
+    """Pick the most informative 1-2 sentences (numbers + action words). No AI."""
+    text = " ".join(x for x in (summary, body) if x)
+    sents = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9₹\"'])", text)
+    t_low = title.lower()
+    seen: set[str] = set()
+    cands = []
+    for i, sent in enumerate(sents):
+        sent = sent.strip()
+        low = sent.lower()
+        if not (40 <= len(sent) <= 300) or low in seen:
+            continue
+        if low[:50] in t_low or t_low[:50] in low:  # only repeats the headline
+            continue
+        seen.add(low)
+        score = (2 if _NUM_RE.search(sent) else 0) + (1 if _VERB_RE.search(sent) else 0) - i * 0.1
+        cands.append((score, i, sent))
+    cands.sort(key=lambda x: (-x[0], x[1]))
+    chosen = sorted(cands[:n], key=lambda x: x[1])
+    out, total = [], 0
+    for _, _, sent in chosen:
+        if total + len(sent) > max_chars:
+            break
+        out.append(sent)
+        total += len(sent)
+    return out
+
+
+def translate_any(text: str) -> str | None:
+    return translate_with(_gt, text) or translate_with(_mymemory, text)
+
+
+def prepare_points(items: list[dict[str, Any]]) -> None:
+    for it in items:
+        if it.get("ai"):
+            continue
+        it["points_en"] = key_sentences(it["title"], it["summary"], it.get("body", ""))
+        it["points_ta"] = [translate_any(x) for x in it["points_en"]]
 
 
 def short_summary(title: str, summary: str) -> str:
@@ -629,10 +732,13 @@ def format_message(item: dict[str, Any]) -> str:
             lines.append("")
             lines.append(f"💡 <b>தாக்கம்:</b> {esc(ai['impact'])}")
     else:
-        body = (item.get("body") or item.get("summary") or "").strip()
-        if body:
+        en, ta = item.get("points_en") or [], item.get("points_ta") or []
+        if en:
             lines.append("")
-            lines.append(f"📄 <i>{esc(body[:350])}{'…' if len(body) > 350 else ''}</i>")
+            lines.append("📌 <b>முக்கிய தகவல்:</b>")
+            for i, sent in enumerate(en):
+                t = ta[i] if i < len(ta) else None
+                lines.append(f"• {esc(t)}" if t else f"• <i>{esc(sent)}</i>")
 
     lines.append("")
     lines.append(f"🇬🇧 <i>{esc(title)}</i>")
@@ -721,6 +827,7 @@ def main() -> None:
         new_items = keep
 
     prepare_translations([it for it in new_items if not it.get("ta_title")])
+    prepare_points(new_items)
 
     for item in new_items:
         msg = format_message(item)
