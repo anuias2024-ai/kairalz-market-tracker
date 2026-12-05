@@ -48,6 +48,9 @@ jobs:
           #       ONE call per run for all new news (max 10), not one per news item.
           # OFF = headline translation only (Google/MyMemory), no explanation.
           # GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # MyMemory free translation gives a bigger daily limit if you give any real email.
+          # Add a Secret named MYMEMORY_EMAIL, then remove the "#" below.
+          # MYMEMORY_EMAIL: ${{ secrets.MYMEMORY_EMAIL }}
         run: python market_tracker.py
 
       - name: Save seen news
