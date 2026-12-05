@@ -293,11 +293,52 @@ def collect_corporate() -> dict[str, list[str]]:
 # --------------------------------------------------------------------------
 # optional Gemini (1 call): Tamil summary, English finance terms kept
 # --------------------------------------------------------------------------
+_GEMINI_MODEL_CACHE: dict = {}
+
+
+def resolve_gemini_model(key: str) -> str:
+    """Use GEMINI_MODEL if it exists for this key, otherwise pick the newest Flash model automatically."""
+    if "m" in _GEMINI_MODEL_CACHE:
+        return _GEMINI_MODEL_CACHE["m"]
+    preferred = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip().replace("models/", "")
+    chosen = preferred
+    try:
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+            headers={"x-goog-api-key": key},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            models = json.loads(resp.read().decode("utf-8")).get("models", [])
+        names = [
+            m["name"].replace("models/", "")
+            for m in models
+            if "generateContent" in (m.get("supportedGenerationMethods") or [])
+        ]
+        if preferred not in names:
+            cands = [
+                n for n in names
+                if "flash" in n and not re.search(r"image|tts|live|audio|embedding|robotics|computer|thinking|exp|preview", n)
+            ]
+
+            def ver(n: str) -> float:
+                m = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+                return float(m.group(1)) if m else 0.0
+
+            cands.sort(key=lambda n: (ver(n), "lite" not in n), reverse=True)
+            if cands:
+                chosen = cands[0]
+        print(f"[Gemini] using model: {chosen}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Gemini] could not list models ({str(exc)[:80]}), using {chosen}")
+    _GEMINI_MODEL_CACHE["m"] = chosen
+    return chosen
+
+
 def gemini_summarize(corp: dict[str, list[str]]) -> str | None:
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key or not corp:
         return None
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    model = resolve_gemini_model(key)
 
     lines = []
     for label, titles in corp.items():
@@ -327,7 +368,7 @@ def gemini_summarize(corp: dict[str, list[str]]) -> str | None:
         )
         with urllib.request.urlopen(req, timeout=40) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
         return text or None
     except Exception as exc:  # noqa: BLE001
         print(f"[Gemini] failed ({model}): {exc}")
@@ -561,6 +602,19 @@ def build_message(now: datetime) -> str:
     if actions is not None:
         corp.pop("💰 Dividend / Bonus / Split", None)
     else:
+        # NSE not reachable: keep only headlines that carry a date / amount / ratio,
+        # drop generic lists such as "Top dividend paying stocks"
+        key = "💰 Dividend / Bonus / Split"
+        if key in corp:
+            useful = [
+                t for t in corp[key]
+                if (NEAR_TERM_RE.search(t) or re.search(r"₹|\brs\.?\s?\d|\d+\s?%|\d+\s?:\s?\d+", t, re.I))
+                and not re.search(r"\b(top|best|highest)\b|dividend yield", t, re.I)
+            ]
+            if useful:
+                corp[key] = useful
+            else:
+                corp.pop(key)
         parts.append("⚠️ NSE official data கிடைக்கவில்லை (server block ஆக இருக்கலாம்). செய்தித் தலைப்புகள் மட்டும் கீழே.")
     if corp:
         summary = gemini_summarize(corp)
