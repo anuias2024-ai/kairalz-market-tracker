@@ -140,6 +140,17 @@ def next_trading_day(d: date) -> date:
     return n
 
 
+def closure_streak(start: date):
+    """Consecutive non-trading days from `start`; returns ([(date, reason)], next_trading_day)."""
+    days = []
+    d = start
+    while not is_trading_day(d):
+        reason = HOLIDAYS.get(d.isoformat()) or "வார இறுதி"
+        days.append((d, reason))
+        d += timedelta(days=1)
+    return days, d
+
+
 def tamil_date(d: date) -> str:
     return f"{TAMIL_DAYS[d.weekday()]}, {d.day} {TAMIL_MONTHS[d.month - 1]} {d.year}"
 
@@ -400,12 +411,15 @@ def _nse_date(v):
     v = (v or "").strip()
     if not v or v == "-":
         return None
-    for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d"):
+    for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d", "%d %b %Y", "%d %B %Y", "%d/%m/%Y"):
         try:
             return datetime.strptime(v, fmt).date()
         except ValueError:
             continue
-    return None
+    try:
+        return datetime.strptime(v[:10], "%Y-%m-%d").date()  # 2026-12-10T00:00:00
+    except ValueError:
+        return None
 
 
 def _money(x: str) -> str:
@@ -417,7 +431,7 @@ def _money(x: str) -> str:
 def classify_action(subject: str):
     low = subject.lower()
     if "dividend" in low:
-        m = re.search(r"(?:rs\.?|re\.?|₹)\s*(\d+(?:\.\d+)?)", subject, re.I)
+        m = re.search(r"(?:rs\.?|re\.?|₹)[\s\-\.]*(\d+(?:\.\d+)?)", subject, re.I)
         kind = re.search(r"\b(interim|final|special)\b", low)
         label = (kind.group(1).capitalize() + " dividend") if kind else "Dividend"
         return "dividend", (f"{label} {_money(m.group(1))}/share" if m else subject)
@@ -496,6 +510,91 @@ def fetch_nse_actions(today: date, days_ahead: int = 7):
     return out
 
 
+def _bse_get(url: str):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.bseindia.com/",
+            "Origin": "https://www.bseindia.com",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        raw = resp.read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8", "ignore"))
+
+
+def _pick(r: dict, *names: str) -> str:
+    low = {str(k).lower(): v for k, v in r.items()}
+    for n in names:
+        v = low.get(n.lower())
+        if v not in (None, ""):
+            return str(v).strip()
+    return ""
+
+
+def fetch_bse_actions(today: date, days_ahead: int = 7):
+    """BSE corporate actions (dividend amount, ex-date, record date). None if BSE is not reachable.
+    Endpoint / field names are tried in a tolerant way and logged, because BSE changes them often."""
+    end = today + timedelta(days=days_ahead)
+    f, t = today.strftime("%Y%m%d"), end.strftime("%Y%m%d")
+    urls = [
+        "https://api.bseindia.com/BseIndiaAPI/api/DefaultData/w?"
+        f"Fdate={f}&Purposecode=&TDate={t}&ddlcategorys=E&ddlindustrys=&scripcode=&segment=0&strSearch=S",
+        "https://api.bseindia.com/BseIndiaAPI/api/CorpAction/w?"
+        f"strCat=-1&strPrevDate={f}&strScrip=&strSearch=P&strToDate={t}&strType=C",
+    ]
+    rows = None
+    for i, u in enumerate(urls, 1):
+        try:
+            d = _bse_get(u)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[BSE] endpoint {i} failed: {str(exc)[:100]}")
+            continue
+        cand = d if isinstance(d, list) else (d.get("Table") if isinstance(d, dict) else None)
+        if isinstance(cand, list) and cand:
+            rows = cand
+            print(f"[BSE] endpoint {i} OK, {len(rows)} raw rows")
+            break
+        print(f"[BSE] endpoint {i}: no rows. Response start: {str(d)[:120]}")
+    if not rows:
+        return None
+
+    out, seen, unclassified = [], set(), set()
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        subject = _pick(r, "Purpose", "purpose_name", "subject", "purpose")
+        kind, detail = classify_action(subject)
+        if not kind:
+            if subject:
+                unclassified.add(subject[:60])
+            continue
+        ex = _nse_date(_pick(r, "Ex_date", "ExDate", "ex_date", "exdate"))
+        rec = _nse_date(_pick(r, "RD_Date", "Record_Date", "recDate", "rd_date"))
+        anchor = ex or rec
+        if not anchor or not (today <= anchor <= end):
+            continue
+        comp = _pick(r, "long_name", "short_name", "company", "scrip_name", "SLONGNAME")
+        sym = _pick(r, "scrip_code", "scripcode", "short_name")
+        key = (comp, kind, detail, ex)
+        if not comp or key in seen:
+            continue
+        seen.add(key)
+        out.append({"symbol": sym, "company": comp, "type": kind, "detail": detail, "ex": ex, "rec": rec})
+    if unclassified:
+        print(f"[BSE] not shown (other types), e.g.: {sorted(unclassified)[:8]}")
+    if rows and not out:
+        first = rows[0] if isinstance(rows[0], dict) else {}
+        print(f"[BSE] 0 usable rows. Field names seen: {list(first.keys())[:20]}")
+        print(f"[BSE] sample: {str(first)[:300]}")
+    out.sort(key=lambda a: (a["ex"] or a["rec"], a["company"]))
+    return out
+
+
 def format_actions(actions: list[dict], today: date) -> list[str]:
     esc = html.escape
 
@@ -530,6 +629,131 @@ def format_actions(actions: list[dict], today: date) -> list[str]:
 
 
 # --------------------------------------------------------------------------
+# clean section layout: one company per line, date underneath
+# --------------------------------------------------------------------------
+SECTION_ORDER = [
+    ("dividend", "💰 DIVIDEND"),
+    ("split", "✂️ STOCK SPLIT"),
+    ("bonus", "🎁 BONUS"),
+    ("rights", "📑 RIGHTS ISSUE"),
+    ("buyback", "🔁 BUYBACK"),
+    ("merger", "🔀 MERGER / DEMERGER"),
+    ("ipo", "🆕 IPO"),
+    ("board_meeting", "📋 BOARD MEETING"),
+    ("agm", "🗓 AGM / EGM"),
+]
+
+
+def nse_to_rows(actions: list[dict]) -> list[dict]:
+    def f(x):
+        return x.strftime("%d.%m.%Y") if x else "—"
+
+    return [
+        {
+            "category": a["type"],
+            "company": a["company"],
+            "detail": a["detail"],
+            "when": f"Ex-date: {f(a['ex'])}  |  Record date: {f(a['rec'])}",
+        }
+        for a in actions
+    ]
+
+
+def gemini_extract_rows(corp: dict[str, list[str]], today: date):
+    """ONE Gemini call: headlines -> structured rows (company, event, date). Facts only from the headline."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    titles = [t for ts in corp.values() for t in ts]
+    if not key or not titles:
+        return None
+    model = resolve_gemini_model(key)
+    prompt = (
+        f"Today is {today.strftime('%d.%m.%Y')} (India). Below are news headlines about Indian stock-market "
+        "corporate events. Extract one row per Indian listed company or IPO. Use ONLY facts written in the "
+        "headline. NEVER invent amounts, dates or companies.\n"
+        "Return ONLY a JSON array. Each object has:\n"
+        '- "category": one of dividend, split, bonus, ipo, board_meeting, other\n'
+        '- "company": company name as written\n'
+        '- "detail": short factual text, e.g. "Dividend ₹5 per share", "Stock split record date", '
+        '"IPO opens", "Board meeting to consider equity share split". Put an amount only if it is written.\n'
+        '- "when": the date in the headline as DD.MM.YYYY when day and month are written (assume the current '
+        'year). A range stays a range (07.12.2026 - 11.12.2026). If the headline only says words like '
+        '"next week", copy those words. If no date at all, use an empty string.\n'
+        "Rules: a headline naming several companies becomes one row per company with the same date text. "
+        "Skip foreign companies, generic lists, opinion pieces and yield rankings, and headlines without a "
+        "specific company. If unsure, skip the headline.\n\nHeadlines:\n"
+        + "\n".join(f"- {t}" for t in titles)
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+        }
+    ).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = "".join(
+            p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought")
+        ).strip()
+        text = re.sub(r"^```(?:json)?|```$", "", text).strip()
+        out = json.loads(text)
+        valid = {c for c, _ in SECTION_ORDER}
+        rows = []
+        for o in out if isinstance(out, list) else []:
+            if not isinstance(o, dict):
+                continue
+            cat = str(o.get("category") or "").strip().lower()
+            company = str(o.get("company") or "").strip()
+            if cat not in valid or not company:
+                continue
+            rows.append(
+                {
+                    "category": cat,
+                    "company": company,
+                    "detail": str(o.get("detail") or "").strip(),
+                    "when": str(o.get("when") or "").strip(),
+                }
+            )
+        print(f"[Gemini] extracted {len(rows)} rows from {len(titles)} headlines")
+        return rows
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Gemini] extract failed ({model}): {str(exc)[:150]}")
+        return None
+
+
+def render_sections(rows: list[dict], limit: int = 10) -> list[str]:
+    esc = html.escape
+    seen: set = set()
+    parts = []
+    for cat, title in SECTION_ORDER:
+        items = []
+        for r in rows:
+            if r["category"] != cat:
+                continue
+            k = (cat, r["company"].lower())
+            if k in seen:
+                continue
+            seen.add(k)
+            items.append(r)
+        if not items:
+            continue
+        lines = []
+        for r in items[:limit]:
+            detail = f" – {esc(r['detail'])}" if r.get("detail") else ""
+            when = esc(r["when"]) if r.get("when") else "தேதி செய்தியில் இல்லை"
+            lines.append(f"• <b>{esc(r['company'])}</b>{detail}\n   📅 {when}")
+        if len(items) > limit:
+            lines.append(f"… +{len(items) - limit} மேலும்")
+        parts.append(f"<b>{title}</b>\n" + "\n".join(lines))
+    return parts
+
+
+# --------------------------------------------------------------------------
 # message
 # --------------------------------------------------------------------------
 def build_message(now: datetime) -> str:
@@ -555,6 +779,16 @@ def build_message(now: datetime) -> str:
         )
     else:
         parts.append("🟢 <b>இன்று சந்தை திறந்திருக்கும்</b> (9:15 AM – 3:30 PM)")
+        tomorrow = today + timedelta(days=1)
+        if not is_trading_day(tomorrow):
+            days, nxt = closure_streak(tomorrow)
+            lines = [f"• {tamil_date(d)} – {esc(r)}" for d, r in days]
+            head = (
+                f"⏰ <b>முன்னறிவிப்பு: நாளை சந்தை விடுமுறை</b> ({esc(days[0][1])})"
+                if len(days) == 1
+                else f"⏰ <b>முன்னறிவிப்பு: நாளை முதல் {len(days)} நாள் தொடர் விடுமுறை</b>"
+            )
+            parts.append(head + "\n" + "\n".join(lines) + f"\nஅடுத்த trading day: {tamil_date(nxt)}")
 
     # upcoming weekday holidays in next 7 days
     upcoming = []
@@ -587,47 +821,38 @@ def build_message(now: datetime) -> str:
     else:
         parts.append("🌍 Global Cues: இன்று டேட்டா கிடைக்கவில்லை.")
 
-    # dividend / split / bonus: NSE official data (with dates + amounts)
-    actions = fetch_nse_actions(today, days_ahead=7)
-    if actions:
-        blocks = format_actions(actions, today)
-        if blocks:
-            parts.append("\n\n".join(blocks))
-            parts.append("ℹ️ Source: NSE (அடுத்த 7 நாள்). Record date / Ex-date மாற்றம் வரலாம்.")
-        else:
-            parts.append("💰 அடுத்த 7 நாளில் Dividend / Split / Bonus / Rights / Buyback நிகழ்வுகள் எதுவும் இல்லை (NSE).")
+    # corporate events: NSE official data (if reachable) + headlines -> clean sections
+    src = "BSE"
+    actions = fetch_bse_actions(today, days_ahead=7)
+    if actions is None:
+        src = "NSE"
+        actions = fetch_nse_actions(today, days_ahead=7)
+    rows: list[dict] = nse_to_rows(actions) if actions else []
 
-    # IPO / board meeting (and dividend headlines if NSE data is not available)
     corp = collect_corporate()
     if actions is not None:
         corp.pop("💰 Dividend / Bonus / Split", None)
     else:
-        # NSE not reachable: keep only headlines that carry a date / amount / ratio,
-        # drop generic lists such as "Top dividend paying stocks"
-        key = "💰 Dividend / Bonus / Split"
-        if key in corp:
-            useful = [
-                t for t in corp[key]
-                if (NEAR_TERM_RE.search(t) or re.search(r"₹|\brs\.?\s?\d|\d+\s?%|\d+\s?:\s?\d+", t, re.I))
-                and not re.search(r"\b(top|best|highest)\b|dividend yield", t, re.I)
-            ]
-            if useful:
-                corp[key] = useful
-            else:
-                corp.pop(key)
-        parts.append("⚠️ NSE official data கிடைக்கவில்லை (server block ஆக இருக்கலாம்). செய்தித் தலைப்புகள் மட்டும் கீழே.")
-    if corp:
-        summary = gemini_summarize(corp)
-        if summary:
-            parts.append("📰 <b>செய்தித் தலைப்புகள்</b>\n" + esc(summary))
+        parts.append("⚠️ BSE / NSE official data கிடைக்கவில்லை. Dividend / Split கீழே செய்தித் தலைப்புகளில் இருந்து மட்டும்; amount இல்லாமல் இருக்கலாம்.")
+
+    ai_rows = gemini_extract_rows(corp, today) if corp else None
+    if ai_rows is not None:
+        rows += ai_rows
+        blocks = render_sections(rows)
+        if blocks:
+            parts.append("\n\n".join(blocks))
         else:
+            parts.append("📰 குறிப்பிட்ட நிறுவன நிகழ்வுகள் எதுவும் கிடைக்கவில்லை.")
+        parts.append("ℹ️ " + (f"{src} + " if actions else "") + "செய்தித் தலைப்புகள் அடிப்படை. தேதி / amount-ஐ NSE/BSE-ல் உறுதிப்படுத்திக்கோங்க.")
+    else:
+        if rows:
+            parts.append("\n\n".join(render_sections(rows)))
+        if corp:  # no Gemini: plain headlines
             blocks = []
             for label, titles in corp.items():
                 blocks.append(f"<b>{esc(label)}</b>\n" + "\n".join(f"• {esc(t)}" for t in titles))
             parts.append("\n\n".join(blocks))
-        parts.append("ℹ️ இவை செய்தித் தலைப்புகள் மட்டுமே. தேதிகளை NSE/BSE-ல் உறுதிப்படுத்திக்கோங்க.")
-    elif actions is None:
-        parts.append("📰 Dividend / IPO / Board Meeting: கடந்த 2 நாளில் செய்தி கிடைக்கவில்லை.")
+            parts.append("ℹ️ இவை செய்தித் தலைப்புகள் மட்டுமே. தேதிகளை NSE/BSE-ல் உறுதிப்படுத்திக்கோங்க.")
 
     return "\n\n".join(parts)
 
