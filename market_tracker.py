@@ -37,7 +37,14 @@ RSS_FEEDS = [
     ("Economic Times Markets", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms", False),
     ("Economic Times Stocks", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms", False),
     ("Hindu BusinessLine Markets", "https://www.thehindubusinessline.com/markets/feeder/default.rss", False),
-    ("Financial Express Market", "https://www.financialexpress.com/market/feed/", False),
+    ("Moneycontrol Market Reports", "https://www.moneycontrol.com/rss/marketreports.xml", False),
+    ("Moneycontrol Market Outlook", "https://www.moneycontrol.com/rss/marketoutlook.xml", False),
+    ("Moneycontrol Economy", "https://www.moneycontrol.com/rss/economy.xml", False),
+    ("Moneycontrol Latest", "https://www.moneycontrol.com/rss/latestnews.xml", False),
+    ("Google News Why Market Moved",
+     "https://news.google.com/rss/search?q=Sensex+Nifty+fall+OR+rise+reason+when:1d&hl=en-IN&gl=IN&ceid=IN:en", False),
+    ("Google News Global Cues",
+     "https://news.google.com/rss/search?q=Fed+OR+crude+OR+Hormuz+OR+tariff+Sensex+Nifty+when:1d&hl=en-IN&gl=IN&ceid=IN:en", False),
     ("Google News India Markets",
      "https://news.google.com/rss/search?q=Indian+stock+market+Nifty+RBI+FII+earnings&hl=en-IN&gl=IN&ceid=IN:en", False),
     ("Google News RBI/SEBI",
@@ -95,9 +102,75 @@ _KEEP_RE = re.compile(
     re.I,
 )
 
+# --------------------------------------------------------------------------
+# relevance: only market-moving news (why Sensex/Nifty moved, RBI/SEBI rules,
+# global cues, FII flows, heavyweights). Everything else is dropped.
+# --------------------------------------------------------------------------
+_NOISE_RE = re.compile(
+    r"recruitment|vacanc|notification out|apply online|admit card|horoscope|astrolog|penny stock|multibagger|"
+    r"stocks? to (?:buy|sell|watch)|buy or sell|should you buy|fixed deposit|\bfd rates?\b|savings account|"
+    r"credit card|\bgmp\b|\bitr\b|tax.saving|\bsip\b|top \d+|best \d+|\d+ (?:stocks|shares) (?:that|which|to)|"
+    r"how many do you own|check details|weekly winners|concurrent gainers|gold rate|silver rate|petrol|diesel|"
+    r"price history|share price (?:highlights|live)|quiz|review\b",
+    re.I,
+)
+_MOVE = (
+    r"fall|falls|fell|drop|drops|dropped|slip|slips|slump|slumps|tumble|tumbles|crash|crashes|plunge|plunges|"
+    r"decline|declines|dip|dips|sink|sinks|rise|rises|rose|jump|jumps|surge|surges|rally|rallies|gain|gains|"
+    r"climb|climbs|snap|snaps|end|ends|close|closes|open|opens|settle|settles|extend|extends|hit|hits|record|"
+    r"weaken|weakens|strengthen|strengthens|spike|spikes|soar|soars|slide|slides"
+)
+_MOVER_RES = [
+    # why / how the index moved
+    re.compile(rf"\b(sensex|nifty|bank nifty|nifty bank|gift nifty|wall street|nasdaq|dow jones|s&p 500)\b.*\b(?:{_MOVE})\b", re.I),
+    re.compile(r"\b(why|reasons?|selloff|sell-off|rout|bloodbath|closing bell|opening bell|market wrap|stock market today|d-street|dalal street)\b", re.I),
+    # macro / central banks
+    re.compile(r"\b(inflation|cpi|wpi|gdp|iip|pmi|trade deficit|fiscal deficit|gst collections?|jobs report|nonfarm|nfp|"
+               r"fomc|federal reserve|\bfed\b|ecb|boj|bank of england|treasury yields?|bond yields?)\b", re.I),
+    # flows
+    re.compile(r"\b(fiis?|fpis?|diis?|foreign (?:investors|institutional))\b.*\b(sell|selling|sold|buy|buying|bought|inflows?|outflows?|dump|dumped|net|pull|pulled|withdraw|withdrew|exit|exits|pour|pours|pump|pumps|invest|invests)\b", re.I),
+    # commodities / currency with a move
+    re.compile(rf"\b(crude|brent|wti|opec|oil prices?|rupee|dollar index|gold prices?)\b.*\b(?:{_MOVE})\b", re.I),
+]
+_POLICY_WHO = re.compile(r"\b(rbi|sebi|finance ministry|cbdt|irdai|pfrda|mpc|monetary policy|repo rate|crr|slr)\b", re.I)
+_POLICY_WHAT = re.compile(
+    r"\b(policy|rates?|hike|hikes|cut|cuts|norms|rules?|regulations?|framework|circular|guidelines?|ban|bans|penalty|fine|"
+    r"mandate|limit|margin|f&o|expiry|lending|liquidity|approves|announces|proposes|tightens|eases|decision)\b", re.I)
+_GEO = re.compile(r"\b(war|ceasefire|iran|israel|hormuz|red sea|tariffs?|sanctions?|trade (?:deal|war)|ukraine|russia)\b", re.I)
+_GEO_MARKET = re.compile(r"\b(market|markets|sensex|nifty|stocks|investors|crude|oil|rupee|dollar|gold|inflation|trade|exports?|supply)\b", re.I)
+_HEAVY = re.compile(
+    r"\b(reliance|hdfc bank|icici bank|infosys|tcs|sbi|state bank|bharti airtel|airtel|l&t|larsen|itc|kotak|axis bank|"
+    r"hul|hindustan unilever|adani|tata motors|maruti|sun pharma|wipro|hcl)\b", re.I)
+_HEAVY_WHAT = re.compile(
+    r"\b(results?|q[1-4]|profit|loss|revenue|guidance|merger|acquisition|acquires|stake|penalty|fine|ban|probe|raid|fraud|"
+    r"downgrade|upgrade|buyback|dividend|split|bonus)\b", re.I)
+_OFFICIAL_IMPORTANT = re.compile(
+    r"monetary policy|repo|\bmpc\b|f&o|margin|\bipo\b|mutual fund|investor|disclosure|listing|trading|exchange|"
+    r"depositor|broker|research analyst|lending|nbfc|bank|capital|liquidity|\bcrr\b|\bslr\b|master direction|"
+    r"framework|norms|regulations?|circular|guidelines?|amendment|penalty|consultation|ban", re.I)
+
+
+def is_market_mover(title: str) -> bool:
+    if _NOISE_RE.search(title):
+        return False
+    if any(r.search(title) for r in _MOVER_RES):
+        return True
+    if _POLICY_WHO.search(title) and _POLICY_WHAT.search(title):
+        return True
+    if _GEO.search(title) and _GEO_MARKET.search(title):
+        return True
+    if _HEAVY.search(title) and _HEAVY_WHAT.search(title):
+        return True
+    return False
+
+
+def is_important_official(title: str) -> bool:
+    return bool(_OFFICIAL_IMPORTANT.search(title))
+
+
 STATE_FILE = "seen_news.json"
-MAX_ITEMS_PER_RUN = 10
-MAX_AGE_HOURS = 8             # normal news older than this is skipped
+MAX_ITEMS_PER_RUN = 5
+MAX_AGE_HOURS = 6             # normal news older than this is skipped
 MAX_AGE_HOURS_OFFICIAL = 36   # RBI / SEBI
 MAX_UNDATED_PER_FEED = 5      # feeds without dates: take only the newest few
 SEND_DELAY_SEC = 1.0
@@ -165,6 +238,7 @@ def fetch_rss_items() -> list[dict[str, Any]]:
     seen_in_run: set[str] = set()
     headers = {"User-Agent": UA, "Accept": "application/rss+xml, application/xml, text/xml, */*"}
     now_utc = datetime.now(timezone.utc)
+    dropped = 0
 
     for source_name, feed_url, official in RSS_FEEDS:
         try:
@@ -207,7 +281,12 @@ def fetch_rss_items() -> list[dict[str, Any]]:
                 continue
             if official and any(p in low_title for p in OFFICIAL_SKIP_PATTERNS):
                 continue
-            if not official and not _MARKET_RE.search(f"{title} {summary}"):
+            if official:
+                if not is_important_official(title):
+                    dropped += 1
+                    continue
+            elif not is_market_mover(title):
+                dropped += 1
                 continue
 
             published = parse_dt(pub_raw)
@@ -239,6 +318,7 @@ def fetch_rss_items() -> list[dict[str, Any]]:
                     "published": published,
                 }
             )
+    print(f"[Filter] kept {len(items)} market-moving items, dropped {dropped} not relevant")
     return items
 
 
@@ -332,7 +412,7 @@ def resolve_gemini_model(key: str) -> str:
     """Use GEMINI_MODEL if it exists for this key, otherwise pick the newest Flash model automatically."""
     if "m" in _GEMINI_MODEL_CACHE:
         return _GEMINI_MODEL_CACHE["m"]
-    preferred = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip().replace("models/", "")
+    preferred = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip().replace("models/", "")
     chosen = preferred
     try:
         req = urllib.request.Request(
@@ -366,14 +446,15 @@ def resolve_gemini_model(key: str) -> str:
     return chosen
 
 
-def gemini_json(prompt: str, timeout: int = 60):
+def gemini_json(prompt: str, timeout: int = 45):
     """Call Gemini and return parsed JSON, or None. Tries: main model with JSON mode -> same model without
     JSON mode -> a lite fallback model. Every failure is printed so the Actions log shows the real reason."""
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         return None
     primary = resolve_gemini_model(key)
-    models = [primary] + (["gemini-3.1-flash-lite"] if primary != "gemini-3.1-flash-lite" else [])
+    alt = "gemini-3.5-flash" if primary == "gemini-3.1-flash-lite" else "gemini-3.1-flash-lite"
+    models = [primary, alt]
     for model in models:
         for json_mode in (True, False):
             cfg: dict = {"temperature": 0.1}
@@ -409,6 +490,8 @@ def gemini_json(prompt: str, timeout: int = 60):
                 print(f"[Gemini] {model} json_mode={json_mode} HTTP {exc.code}: {detail}")
             except Exception as exc:  # noqa: BLE001
                 print(f"[Gemini] {model} json_mode={json_mode} failed: {str(exc)[:150]}")
+                if "timed out" in str(exc).lower():
+                    break  # same model will time out again -> try the next model
     return None
 
 
@@ -907,3 +990,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+  
