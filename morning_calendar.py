@@ -311,7 +311,7 @@ def resolve_gemini_model(key: str) -> str:
     """Use GEMINI_MODEL if it exists for this key, otherwise pick the newest Flash model automatically."""
     if "m" in _GEMINI_MODEL_CACHE:
         return _GEMINI_MODEL_CACHE["m"]
-    preferred = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip().replace("models/", "")
+    preferred = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip().replace("models/", "")
     chosen = preferred
     try:
         req = urllib.request.Request(
@@ -345,14 +345,15 @@ def resolve_gemini_model(key: str) -> str:
     return chosen
 
 
-def gemini_json(prompt: str, timeout: int = 60):
+def gemini_json(prompt: str, timeout: int = 45):
     """Call Gemini and return parsed JSON, or None. Tries: main model with JSON mode -> same model without
     JSON mode -> a lite fallback model. Every failure is printed so the Actions log shows the real reason."""
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         return None
     primary = resolve_gemini_model(key)
-    models = [primary] + (["gemini-3.1-flash-lite"] if primary != "gemini-3.1-flash-lite" else [])
+    alt = "gemini-3.5-flash" if primary == "gemini-3.1-flash-lite" else "gemini-3.1-flash-lite"
+    models = [primary, alt]
     for model in models:
         for json_mode in (True, False):
             cfg: dict = {"temperature": 0.1}
@@ -388,6 +389,8 @@ def gemini_json(prompt: str, timeout: int = 60):
                 print(f"[Gemini] {model} json_mode={json_mode} HTTP {exc.code}: {detail}")
             except Exception as exc:  # noqa: BLE001
                 print(f"[Gemini] {model} json_mode={json_mode} failed: {str(exc)[:150]}")
+                if "timed out" in str(exc).lower():
+                    break  # same model will time out again -> try the next model
     return None
 
 
