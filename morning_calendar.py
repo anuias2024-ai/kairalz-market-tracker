@@ -345,6 +345,52 @@ def resolve_gemini_model(key: str) -> str:
     return chosen
 
 
+def gemini_json(prompt: str, timeout: int = 60):
+    """Call Gemini and return parsed JSON, or None. Tries: main model with JSON mode -> same model without
+    JSON mode -> a lite fallback model. Every failure is printed so the Actions log shows the real reason."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        return None
+    primary = resolve_gemini_model(key)
+    models = [primary] + (["gemini-3.1-flash-lite"] if primary != "gemini-3.1-flash-lite" else [])
+    for model in models:
+        for json_mode in (True, False):
+            cfg: dict = {"temperature": 0.1}
+            if json_mode:
+                cfg["responseMimeType"] = "application/json"
+            body = json.dumps({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": cfg}).encode("utf-8")
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                req = urllib.request.Request(
+                    url, data=body, method="POST",
+                    headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                parts = data["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                text = re.sub(r"^```(?:json)?|```$", "", text).strip()
+                try:
+                    out = json.loads(text)
+                except ValueError:
+                    m = re.search(r"(\[.*\]|\{.*\})", text, re.S)
+                    if not m:
+                        raise
+                    out = json.loads(m.group(1))
+                print(f"[Gemini] OK model={model} json_mode={json_mode}")
+                return out
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", "ignore")[:200]
+                except Exception:  # noqa: BLE001
+                    pass
+                print(f"[Gemini] {model} json_mode={json_mode} HTTP {exc.code}: {detail}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Gemini] {model} json_mode={json_mode} failed: {str(exc)[:150]}")
+    return None
+
+
 def gemini_summarize(corp: dict[str, list[str]]) -> str | None:
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key or not corp:
@@ -683,25 +729,10 @@ def gemini_extract_rows(corp: dict[str, list[str]], today: date):
         "specific company. If unsure, skip the headline.\n\nHeadlines:\n"
         + "\n".join(f"- {t}" for t in titles)
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    body = json.dumps(
-        {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }
-    ).encode("utf-8")
     try:
-        req = urllib.request.Request(
-            url, data=body, method="POST",
-            headers={"Content-Type": "application/json", "x-goog-api-key": key},
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        text = "".join(
-            p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought")
-        ).strip()
-        text = re.sub(r"^```(?:json)?|```$", "", text).strip()
-        out = json.loads(text)
+        out = gemini_json(prompt)
+        if out is None:
+            return
         valid = {c for c, _ in SECTION_ORDER}
         rows = []
         for o in out if isinstance(out, list) else []:
@@ -847,6 +878,17 @@ def build_message(now: datetime) -> str:
     else:
         if rows:
             parts.append("\n\n".join(render_sections(rows)))
+        key = "💰 Dividend / Bonus / Split"
+        if key in corp:  # keep only headlines that carry a date / amount; drop generic lists
+            useful = [
+                t for t in corp[key]
+                if (NEAR_TERM_RE.search(t) or re.search(r"₹|\brs\.?\s?\d|\d+\s?%|\d+\s?:\s?\d+", t, re.I))
+                and not re.search(r"\b(top|best|highest)\b|dividend yield", t, re.I)
+            ]
+            if useful:
+                corp[key] = useful
+            else:
+                corp.pop(key)
         if corp:  # no Gemini: plain headlines
             blocks = []
             for label, titles in corp.items():
