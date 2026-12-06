@@ -366,6 +366,52 @@ def resolve_gemini_model(key: str) -> str:
     return chosen
 
 
+def gemini_json(prompt: str, timeout: int = 60):
+    """Call Gemini and return parsed JSON, or None. Tries: main model with JSON mode -> same model without
+    JSON mode -> a lite fallback model. Every failure is printed so the Actions log shows the real reason."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        return None
+    primary = resolve_gemini_model(key)
+    models = [primary] + (["gemini-3.1-flash-lite"] if primary != "gemini-3.1-flash-lite" else [])
+    for model in models:
+        for json_mode in (True, False):
+            cfg: dict = {"temperature": 0.1}
+            if json_mode:
+                cfg["responseMimeType"] = "application/json"
+            body = json.dumps({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": cfg}).encode("utf-8")
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                req = urllib.request.Request(
+                    url, data=body, method="POST",
+                    headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                parts = data["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                text = re.sub(r"^```(?:json)?|```$", "", text).strip()
+                try:
+                    out = json.loads(text)
+                except ValueError:
+                    m = re.search(r"(\[.*\]|\{.*\})", text, re.S)
+                    if not m:
+                        raise
+                    out = json.loads(m.group(1))
+                print(f"[Gemini] OK model={model} json_mode={json_mode}")
+                return out
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", "ignore")[:200]
+                except Exception:  # noqa: BLE001
+                    pass
+                print(f"[Gemini] {model} json_mode={json_mode} HTTP {exc.code}: {detail}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Gemini] {model} json_mode={json_mode} failed: {str(exc)[:150]}")
+    return None
+
+
 def gemini_translate(items: list[dict[str, Any]]) -> None:
     """ONE Gemini call for all pending items (only if GEMINI_API_KEY is set)."""
     key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -384,23 +430,10 @@ def gemini_translate(items: list[dict[str, Any]]) -> None:
         'each like {"title": "...", "summary": "..."} (summary may be empty).\n\n'
         + json.dumps(payload_items, ensure_ascii=False)
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    body = json.dumps(
-        {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }
-    ).encode("utf-8")
     try:
-        req = urllib.request.Request(
-            url, data=body, method="POST",
-            headers={"Content-Type": "application/json", "x-goog-api-key": key},
-        )
-        with urllib.request.urlopen(req, timeout=40) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
-        text = re.sub(r"^```(?:json)?|```$", "", text).strip()
-        out = json.loads(text)
+        out = gemini_json(prompt)
+        if out is None:
+            return
         if not isinstance(out, list) or len(out) != len(items):
             print("[Translate/Gemini] unexpected response shape")
             return
@@ -528,23 +561,10 @@ def explain_with_gemini(items: list[dict[str, Any]]) -> None:
         "results, war or oil shocks); low = routine or administrative, or about one small entity.\n\n"
         + json.dumps(payload, ensure_ascii=False)
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    body = json.dumps(
-        {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }
-    ).encode("utf-8")
     try:
-        req = urllib.request.Request(
-            url, data=body, method="POST",
-            headers={"Content-Type": "application/json", "x-goog-api-key": key},
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
-        text = re.sub(r"^```(?:json)?|```$", "", text).strip()
-        out = json.loads(text)
+        out = gemini_json(prompt)
+        if out is None:
+            return
         if not isinstance(out, list) or len(out) != len(items):
             print("[Gemini] unexpected response shape")
             return
